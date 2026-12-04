@@ -909,10 +909,35 @@ def _strip_folio_brackets(glyphs: list[Any], templates: Any, bracket_mask: Any) 
     return glyphs[1 if leading else 0 : len(glyphs) - (1 if trailing else 0)]
 
 
+def _is_isolated_printed_folio(image: Image.Image, box: list[int]) -> bool:
+    """Use a strict geometric gate before disambiguating digit/letter twins."""
+    from . import models
+
+    width, height = image.size
+    x1, y1, x2, y2 = box
+    center = (x1 + x2) / (2 * width)
+    if width >= height or not (0.91 <= y1 / height and y2 / height <= 0.998):
+        return False
+    if not (0.055 <= center <= 0.22 or 0.78 <= center <= 0.945):
+        return False
+    gray = models.np.asarray(image.convert("L"))
+    band = max(2, (y2 - y1) // 2)
+    lower = gray[y2:min(height, y2 + band), max(0, x1 - band):min(width, x2 + band)]
+    if not lower.size or float(models.np.mean(lower < 225)) > 0.03:
+        return False
+    return (
+        _is_quiet_margin_box(image, box, gray=gray)
+        and _is_sparse_outer_margin_band(image, box, gray=gray, fill="white")
+        and _has_clear_bottom_margin_below(image, box, gray=gray, fill="white")
+    )
+
+
 def _recognize_local_digit_group(
     image: Image.Image,
     box: list[int],
     user_model: dict[str, Any] | None = None,
+    *,
+    allow_isolated_twin: bool = False,
 ) -> tuple[str, float]:
     """Recognize a small candidate as digits using synthetic local templates."""
     from . import models
@@ -940,6 +965,22 @@ def _recognize_local_digit_group(
     # run of glyphs is a caption fragment, not a folio.
     if not 1 <= len(glyphs) <= 4:
         return "", 0.0
+    if allow_isolated_twin:
+        # An isolated, typeset run is a stronger cue than a single ambiguous
+        # shape. The fallback is deliberately unavailable to a lone mark.
+        if not 2 <= len(glyphs) <= 3:
+            return "", 0.0
+        spans = [
+            models.np.flatnonzero(models.np.any(glyph > 0, axis=1))
+            for glyph in glyphs
+        ]
+        if any(not rows.size for rows in spans):
+            return "", 0.0
+        heights = [int(rows[-1] - rows[0] + 1) for rows in spans]
+        baselines = [int(rows[-1]) for rows in spans]
+        if min(heights) < 0.76 * max(heights) or max(baselines) - min(baselines) > max(2, 0.20 * max(heights)):
+            return "", 0.0
+    ambiguous_twins = 0
     recognized = []
     confidences = []
     learned_features = (user_model or {}).get("positiveFeatures")
@@ -1006,18 +1047,77 @@ def _recognize_local_digit_group(
         # learned similarity and a real folio clears the margin easily.
         if best_digit - best_non_glyph < _NON_GLYPH_DIGIT_MARGIN:
             return "", max(0.0, best_digit)
-        if best_digit < (0.70 if learned_match else 0.76) or (
-            not learned_match
-            and not twin_letter
-            and best_digit - best_other < 0.025
-        ):
+        digit_letter_gap = best_digit - best_other
+        ambiguous = not learned_match and not twin_letter and digit_letter_gap < 0.025
+        if best_digit < (0.70 if learned_match else 0.76):
             return "", max(0.0, best_digit)
+        if ambiguous:
+            # Only one known twin may borrow confidence from the rest of the
+            # run. Do not relax the stroke classifier or arbitrary letters.
+            if (
+                not allow_isolated_twin
+                or ambiguous_twins
+                or best_digit < 0.85
+                or digit_letter_gap < -0.018
+                or str(label_array[best_other_index]) not in _DIGIT_LETTER_TWINS.get(
+                    template_digit, frozenset()
+                )
+            ):
+                return "", max(0.0, best_digit)
+            ambiguous_twins += 1
         recognized.append(learned_digit if best_digit_index < 0 else str(label_array[best_digit_index]))
         confidences.append(best_digit)
     confidence = min(confidences) if confidences else 0.0
     if negative_similarity >= 0.90 and negative_similarity >= confidence - 0.015:
         return "", max(0.0, confidence - 0.10)
     return "".join(recognized), confidence
+
+
+def _recognize_scaled_isolated_folio(
+    image: Image.Image, box: list[int], user_model: dict[str, Any] | None
+) -> tuple[str, float]:
+    """Read an already verified, isolated margin box at two local scales.
+
+    Only OCR sees the resized crops. The original candidate coordinates and
+    cleanup mask stay in source pixels.
+    """
+    mask = _local_ocr_mask(image, box)
+    if mask is None or _mark_runs_off_the_sheet(image, box, mask):
+        return "", 0.0
+    glyphs = _split_local_ocr_glyphs(mask)
+    if not 2 <= len(glyphs) <= 3:
+        return "", 0.0
+    x1, y1, x2, y2 = box
+    pad = 4
+    crop = image.convert("L").crop((x1 - pad, y1 - pad, x2 + pad, y2 + pad))
+    def read(scale: float) -> tuple[str, float]:
+        reduced = crop.resize(
+            (round(crop.width * scale), round(crop.height * scale)),
+            Image.Resampling.LANCZOS,
+        )
+        border = round(pad * scale)
+        number, score = _recognize_local_digit_group(
+            reduced, [border, border, reduced.width - border, reduced.height - border],
+            user_model, allow_isolated_twin=True,
+        )
+        if len(number) != len(glyphs) or score < 0.92:
+            return "", 0.0
+        return number, score
+
+    # Preserve the primary pair; a second local pair helps when resizing
+    # at the primary scales erases a thin stroke or joins adjacent marks.
+    # Any confident disagreement vetoes the candidate.
+    primary = [read(scale) for scale in (0.75, 0.78)]
+    valid_primary = {number for number, _ in primary if number}
+    if len(valid_primary) > 1:
+        return "", 0.0
+    if all(number for number, _ in primary):
+        return primary[0][0], min(score for _, score in primary)
+    alternate = [read(scale) for scale in (0.80, 0.85)]
+    number = alternate[0][0]
+    if not number or alternate[1][0] != number or (valid_primary and number not in valid_primary):
+        return "", 0.0
+    return number, min(score for _, score in alternate)
 
 
 def _spread_partner_folio(
@@ -1134,6 +1234,16 @@ def detect_page_numbers_locally(
             if exact is not None
             else _recognize_local_digit_group(image, candidate["box"], user_model)
         )
+        isolated_footer = False
+        if not recognized and exact is None and _is_isolated_printed_folio(image, candidate["box"]):
+            recognized, confidence = _recognize_local_digit_group(
+                image, candidate["box"], user_model, allow_isolated_twin=True
+            )
+            if not recognized and confidence >= 0.90:
+                recognized, confidence = _recognize_scaled_isolated_folio(
+                    image, candidate["box"], user_model
+                )
+            isolated_footer = bool(recognized)
         vetoed = any(
             _boxes_overlap_ratio(candidate["box"], box) >= 0.35
             for box in negative_boxes
@@ -1168,6 +1278,7 @@ def detect_page_numbers_locally(
             "vetoedByUser": vetoed,
             "duplicateOfTaughtBox": duplicate,
             "offLearnedProfile": off_profile,
+            "isolatedFooter": isolated_footer,
         }
         decisions.append(decision)
         if is_number:
@@ -1201,6 +1312,7 @@ def detect_page_numbers_locally(
         "selectedIds": [item[0]["id"] for item in selected],
         "recognizedDigits": {item[0]["id"]: item[1]["recognized_text"] for item in selected},
         "manualExactBoxes": manual_exact_boxes,
+        "isolatedFooterBoxes": [list(item[0]["box"]) for item in selected if item[1]["isolatedFooter"]],
         "decisions": decisions,
         "hasAmbiguousCandidates": bool(candidates) and not bool(selected),
         "memoryRevision": str(user_model.get("revision") or 0),
@@ -3570,7 +3682,18 @@ def _page_number_cleanup_from_decision(
             "color": list(rgb_fill),
             "background": fill_stats,
         })
-    automatic_boxes = [box for box in boxes if tuple(int(value) for value in box) not in manual_keys]
+    # These were accepted only on a verified light gutter. Do not use the
+    # general inpainting mask, whose dilation can cross a nearby panel rule.
+    footer_keys = {tuple(box) for box in decision.get("isolatedFooterBoxes", [])}
+    bounded_keys = manual_keys | footer_keys
+    for x1, y1, x2, y2 in footer_keys.intersection(tuple(box) for box in boxes):
+        patch = bgr[y1:y2, x1:x2]
+        # Take the local light paper value from the actual box, not the panel.
+        luminance = models.cv2.cvtColor(patch, models.cv2.COLOR_BGR2GRAY)
+        paper = patch[luminance >= 225]
+        if paper.size:
+            cleaned[y1:y2, x1:x2] = models.np.median(paper, axis=0).astype(models.np.uint8)
+    automatic_boxes = [box for box in boxes if tuple(int(value) for value in box) not in bounded_keys]
     if automatic_boxes:
         mask = create_mask_image(
             bgr.shape[0], bgr.shape[1], {"boxes": automatic_boxes, "masks": []}, padding
