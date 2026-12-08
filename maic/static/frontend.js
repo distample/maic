@@ -128,7 +128,7 @@ let S={
   convAutoBalanceMarginPct:_lsf('convAutoBalanceMarginPct',3.0),
   convKindleDocType:(()=>{
     const v=(localStorage.getItem('mcs_convKindleDocType')||'pdoc').toLowerCase();
-    return v==='pdoc'?'pdoc':'ebok';
+    return v==='ebok'?'ebok':'pdoc';
   })(),
   convRotateFirst:_lsb('convRotateFirst',false),
   convPreviewVariant:'auto',
@@ -1160,7 +1160,7 @@ function _convBuildPreviewRequest(file){
   const ph=pinfo&&Number.isFinite(Number(pinfo.height))?parseInt(pinfo.height,10):0;
   const editOps=(file&&file.relPath&&Array.isArray(S.convEditOps[file.relPath]))?S.convEditOps[file.relPath]:[];
   const noCrop=!!(file&&file.relPath&&S.convExclusions[file.relPath]&&S.convExclusions[file.relPath]['no-crop']);
-  const customCrop=!!(file&&file.relPath&&S.convCustomCrop[file.relPath]);
+  const customCrop=!!(file&&file.relPath&&S.convCustomCrop[file.path]);
   const excluded=!!(file&&(S.convExcluded||{})[file.relPath]);
   const native=_isNativeFormat(S.convFormat);
   return {
@@ -1202,14 +1202,14 @@ function _convUsesFinalPreview(){
 }
 function _convBuildFinalPreviewRequest(file){
   const req=_convBuildPreviewRequest(file);
-  const extra=S.convExtraMargin[file.relPath];
+  const extra=S.convExtraMargin[file.path];
   return {...req,
     hq:!String(S.convFormat).toUpperCase().startsWith('KFX')&&!!S.convHQ,
     no_padding:!!S.convKfxNoPadding,
     force_color:!!S.convForceColor,
     is_cover:/^cover\.[^.]+$/i.test(file.relPath||''),
     spread_preview_mode:parseInt(S.convSpreadPreviewMode)||0,
-    custom_crop:S.convCustomCrop[file.relPath]||null,
+    custom_crop:S.convCustomCrop[file.path]||null,
     custom_split:S.convCustomSplit[file.relPath]||null,
     extra_margin:extra?{...extra,color:extra.color||S._convExtraMarginColor}:null
   };
@@ -1561,14 +1561,14 @@ function _convSamplePreviewColor(image,point){
   const pixel=ctx.getImageData(0,0,1,1).data;
   return '#'+Array.from(pixel.slice(0,3),value=>value.toString(16).padStart(2,'0')).join('');
 }
-function _getExtraMarginFillColor(relPath){
-  if(relPath){const em=S.convExtraMargin[relPath];if(em&&em.color)return em.color;}
+function _getExtraMarginFillColor(pagePath){
+  if(pagePath){const em=S.convExtraMargin[pagePath];if(em&&em.color)return em.color;}
   return S._convExtraMarginColor||'#ffffff';
 }
-function _applyExtraMarginFrame(img,relPath,syncWrapFn){
+function _applyExtraMarginFrame(img,pagePath,syncWrapFn){
   // Expand canvas with fill-colored margins (used for no-crop / excluded images where crop overlay is absent)
   if(img._emApplied)return;
-  const em=S.convExtraMargin[relPath];
+  const em=S.convExtraMargin[pagePath];
   if(!em)return;
   const natW=img.naturalWidth||1;
   const natH=img.naturalHeight||1;
@@ -1580,7 +1580,7 @@ function _applyExtraMarginFrame(img,relPath,syncWrapFn){
   canvas.width=totalW;
   canvas.height=totalH;
   const ctx=canvas.getContext('2d');
-  ctx.fillStyle=_getExtraMarginFillColor(relPath);
+  ctx.fillStyle=_getExtraMarginFillColor(pagePath);
   ctx.fillRect(0,0,totalW,totalH);
   ctx.drawImage(img,mL,mT,natW,natH);
   ctx.strokeStyle='rgba(34,197,94,0.5)';
@@ -1711,16 +1711,16 @@ function _drawWatermarkRemovalMasks(container,cropData,sourceRegion){
   container.append(overlay);return true;
 }
 
-function _drawCropOverlay(container,imgEl,cropData,relPath){
+function _drawCropOverlay(container,imgEl,cropData,pagePath){
   const old2=container.querySelector('.crop-overlay-wrap');if(old2)old2.remove();
   const {width:natW,height:natH,crop}=cropData;
   const previewVariant=String((cropData&&cropData.preview_variant)||'N').toUpperCase();
-  const canEdit=!!relPath&&previewVariant==='N';
+  const canEdit=!!pagePath&&previewVariant==='N';
 
   // Use editable crop bounds - init from custom crops if exists, else from detected
-  const cropKey=natW+'x'+natH+'|'+(relPath||'')+'|'+previewVariant;
+  const cropKey=natW+'x'+natH+'|'+(pagePath||'')+'|'+previewVariant;
   if(!S._editCrop||S._editCropKey!==cropKey){
-    const custom=canEdit&&relPath?S.convCustomCrop[relPath]:null;
+    const custom=canEdit&&pagePath?S.convCustomCrop[pagePath]:null;
     if(canEdit&&custom&&custom.width===natW&&custom.height===natH){
       S._editCrop={top:custom.top,bottom:custom.bottom,left:custom.left,right:custom.right};
     } else {
@@ -1736,7 +1736,7 @@ function _drawCropOverlay(container,imgEl,cropData,relPath){
   const interCols=Array.isArray(inter.cols)?inter.cols:[];
 
   // Extra margin data — margin strips go OUTSIDE crop boundary, pushing mask outward
-  const _em=relPath?S.convExtraMargin[relPath]:null;
+  const _em=pagePath?S.convExtraMargin[pagePath]:null;
   const _emT=_em?(_em.top||0):0,_emB=_em?(_em.bottom||0):0,_emL=_em?(_em.left||0):0,_emR=_em?(_em.right||0):0;
   // Crop boundary positions (for dashed line, handles, inter-panel)
   const tPct=(ec.top/natH*100).toFixed(3);
@@ -1784,11 +1784,11 @@ function _drawCropOverlay(container,imgEl,cropData,relPath){
   const cropT=_ry(tPct),cropL=_rx(lPct),cropB=_ry(String(100-parseFloat(bPct))),cropR=_rx(String(100-parseFloat(rPct)));
   wrap.append(h('div',{style:{position:'absolute',top:cropT+'%',left:cropL+'%',width:(cropR-cropL)+'%',height:(cropB-cropT)+'%',
     border:'1.5px dashed '+bc,boxSizing:'border-box',pointerEvents:'none'}}));
-  // maic guide: cyan line is the page boundary kept by maic; the green band
+  // MAiC guide: cyan line is the page boundary kept by MAiC; the green band
   // between it and the content guide is the configured preserved margin.
   const _maicCrop=cropData&&cropData.maic_preview_crop;
   const _maicContent=cropData&&cropData.maic_content_crop;
-  // A manual crop supersedes maic crop for this page immediately.  The
+  // A manual crop supersedes MAiC crop for this page immediately.  The
   // current cropData still contains the previous automatic guides until the
   // preview is requested again, so do not keep drawing their cyan boundary
   // or preserved-margin mask while the user is editing a custom frame.
@@ -1819,11 +1819,11 @@ function _drawCropOverlay(container,imgEl,cropData,relPath){
     wrap.append(h('div',{style:{position:'absolute',top:'calc('+mt+'% + 4px)',left:'calc('+ml+'% + 4px)',
       background:'rgba(8,47,73,0.88)',border:'1px solid rgba(34,211,238,0.55)',borderRadius:'999px',
       color:'#cffafe',fontSize:'0.54rem',fontWeight:'700',padding:'2px 6px',pointerEvents:'none',zIndex:'12'}},
-      `maic ${pct}% · ${px}px`));
+      `MAiC ${pct}% · ${px}px`));
   }
   // Margin fill strips between mask and crop boundary
   if(_emT||_emB||_emL||_emR){
-    const fillColor=_getExtraMarginFillColor(relPath);
+    const fillColor=_getExtraMarginFillColor(pagePath);
     const gc='rgba(34,197,94,0.6)';
     if(_emT&&cropT>mTy){
       wrap.append(h('div',{style:{position:'absolute',top:mTy+'%',left:mLx+'%',width:(mRx-mLx)+'%',
@@ -1873,23 +1873,23 @@ function _drawCropOverlay(container,imgEl,cropData,relPath){
     });
   }
 
-  if(isCustom&&relPath){
+  if(isCustom&&pagePath){
     const badge=h('div',{style:{position:'absolute',top:'4px',right:'4px',background:'rgba(100,150,255,0.85)',
       color:'#fff',fontSize:'0.55rem',fontWeight:'600',padding:'2px 6px',borderRadius:'4px',pointerEvents:'auto',cursor:'pointer',
       display:'flex',alignItems:'center',gap:'3px'},
       title:t('conv.crop_reset','Reset to auto'),
-      onClick:()=>{delete S.convCustomCrop[relPath];_invalidateCropCaches();render();}});
+      onClick:()=>{delete S.convCustomCrop[pagePath];_invalidateCropCaches();render();}});
     badge.textContent='\u2702 '+t('conv.crop_custom','Custom');
     wrap.append(badge);
   }
   const hs='6px';
   const _saveCrop=()=>{
-    if(!canEdit||!relPath)return;
+    if(!canEdit||!pagePath)return;
     const e2=S._editCrop;
     if(e2.top!==origCrop.top||e2.bottom!==origCrop.bottom||e2.left!==origCrop.left||e2.right!==origCrop.right){
-      S.convCustomCrop[relPath]={top:e2.top,bottom:e2.bottom,left:e2.left,right:e2.right,width:natW,height:natH};
+      S.convCustomCrop[pagePath]={top:e2.top,bottom:e2.bottom,left:e2.left,right:e2.right,width:natW,height:natH};
     } else {
-      delete S.convCustomCrop[relPath];
+      delete S.convCustomCrop[pagePath];
     }
   };
   const mkHandle=(cursor,posStyle,onDrag)=>{
@@ -1904,7 +1904,7 @@ function _drawCropOverlay(container,imgEl,cropData,relPath){
         const scale=S.convViewScale||1;
         onDrag(dx/scale,dy/scale,startCrop,natW,natH,imgRect.width/natW/scale,imgRect.height/natH/scale);
         while(wrap.firstChild)wrap.removeChild(wrap.firstChild);
-        _drawCropOverlay(container,imgEl,cropData,relPath);
+        _drawCropOverlay(container,imgEl,cropData,pagePath);
       };
       const onUp=()=>{
         document.removeEventListener('mousemove',onMove);
@@ -2080,7 +2080,7 @@ function _convGetRegionByVariantForCrop(variant,splitRegs,mangaMode){
   const topVariant='S2';
   return v===topVariant?splitRegs.top:splitRegs.bottom;
 }
-function _drawCropOverlayPairSplit(slots,cropData,relPath){
+function _drawCropOverlayPairSplit(slots,cropData,pagePath){
   if(!Array.isArray(slots)||slots.length<1||!cropData||!cropData.crop)return false;
   const natW=Math.max(1,parseInt(cropData.width,10)||0);
   const natH=Math.max(1,parseInt(cropData.height,10)||0);
@@ -2091,10 +2091,10 @@ function _drawCropOverlayPairSplit(slots,cropData,relPath){
   const _fixedCrop=(cropData&&cropData.crop)||{left:0,right:natW-1,top:0,bottom:natH-1};
   const _basePreviewRegs=_convGetPreviewSplitRegionsForCrop(natW,natH,_fixedCrop);
   const previewVariant=String((cropData&&cropData.preview_variant)||'N').toUpperCase();
-  const canEdit=!!relPath&&previewVariant==='N';
-  const cropKey=natW+'x'+natH+'|'+(relPath||'')+'|'+previewVariant;
+  const canEdit=!!pagePath&&previewVariant==='N';
+  const cropKey=natW+'x'+natH+'|'+(pagePath||'')+'|'+previewVariant;
   if(!S._editCrop||S._editCropKey!==cropKey){
-    const custom=canEdit&&relPath?S.convCustomCrop[relPath]:null;
+    const custom=canEdit&&pagePath?S.convCustomCrop[pagePath]:null;
     if(canEdit&&custom&&custom.width===natW&&custom.height===natH){
       S._editCrop={top:custom.top,bottom:custom.bottom,left:custom.left,right:custom.right};
     } else {
@@ -2108,12 +2108,12 @@ function _drawCropOverlayPairSplit(slots,cropData,relPath){
   const interCols=Array.isArray(inter.cols)?inter.cols:[];
   const hs='6px';
   const _saveCrop=()=>{
-    if(!canEdit||!relPath)return;
+    if(!canEdit||!pagePath)return;
     const e2=S._editCrop;
     if(e2.top!==origCrop.top||e2.bottom!==origCrop.bottom||e2.left!==origCrop.left||e2.right!==origCrop.right){
-      S.convCustomCrop[relPath]={top:e2.top,bottom:e2.bottom,left:e2.left,right:e2.right,width:natW,height:natH};
+      S.convCustomCrop[pagePath]={top:e2.top,bottom:e2.bottom,left:e2.left,right:e2.right,width:natW,height:natH};
     } else {
-      delete S.convCustomCrop[relPath];
+      delete S.convCustomCrop[pagePath];
     }
   };
   const _slotInfos=slots.map((slot,idx)=>{
@@ -2199,7 +2199,7 @@ function _drawCropOverlayPairSplit(slots,cropData,relPath){
           wrap.append(h('div',{style:{position:'absolute',top:'calc('+mt+'% + 4px)',left:'calc('+ml+'% + 4px)',
             background:'rgba(8,47,73,0.88)',border:'1px solid rgba(34,211,238,0.55)',borderRadius:'999px',
             color:'#cffafe',fontSize:'0.54rem',fontWeight:'700',padding:'2px 6px',pointerEvents:'none',zIndex:'12'}},
-            `maic ${pct}% · ${px}px`));
+            `MAiC ${pct}% · ${px}px`));
         }
       }
       if(!isCustom&&(interRows.length||interCols.length)){
@@ -2242,12 +2242,12 @@ function _drawCropOverlayPairSplit(slots,cropData,relPath){
         _isLeftHalf=region.x0===0;
         _isRightHalf=region.x1===natW-1;
       }
-      if(isCustom&&relPath&&_isRightHalf){
+      if(isCustom&&pagePath&&_isRightHalf){
         const badge=h('div',{style:{position:'absolute',top:'4px',right:'4px',background:'rgba(100,150,255,0.85)',
           color:'#fff',fontSize:'0.55rem',fontWeight:'600',padding:'2px 6px',borderRadius:'4px',pointerEvents:'auto',cursor:'pointer',
           display:'flex',alignItems:'center',gap:'3px'},
           title:t('conv.crop_reset','Reset to auto'),
-          onClick:()=>{delete S.convCustomCrop[relPath];_invalidateCropCaches();render();}});
+          onClick:()=>{delete S.convCustomCrop[pagePath];_invalidateCropCaches();render();}});
         badge.textContent='\u2702 '+t('conv.crop_custom','Custom');
         wrap.append(badge);
       }
@@ -2795,14 +2795,14 @@ function renderArtifactProfileOverlays(app){
     panel.append(h('div',{style:{fontSize:'1rem',fontWeight:'700',marginBottom:'.25rem'}},
       t('artifacts.add_title','Add a reusable sample')));
     panel.append(h('div',{style:{fontSize:'.7rem',color:'var(--text3)',lineHeight:'1.45',marginBottom:'.75rem'}},
-      t('artifacts.action_desc','Choose what maic should do when similar content is found.')));
+      t('artifacts.action_desc','Choose what MAiC should do when similar content is found.')));
     const actionRow=h('div',{style:{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'.5rem',marginBottom:'.85rem'}});
     const actionButton=(action,label,description,color)=>h('button',{type:'button',style:{textAlign:'left',padding:'.65rem .7rem',borderRadius:'8px',cursor:'pointer',
       color:'var(--text)',background:draft.action===action?color:'var(--glass2)',border:draft.action===action?'1px solid currentColor':'1px solid var(--glass-border)'},
       onClick:()=>{if(draft.action!==action){draft.action=action;render();setTimeout(loadCurrentImage,30);}}},
       h('div',{style:{fontSize:'.74rem',fontWeight:'700'}},label),h('div',{style:{fontSize:'.61rem',color:'var(--text3)',marginTop:'3px',lineHeight:'1.3'}},description));
     actionRow.append(
-      actionButton('remove',t('artifacts.action_remove','Remove matches'),t('artifacts.action_remove_desc','maic removes matches on a uniform background and ignores confirmed perimeter matches when calculating the crop.'),'rgba(168,85,247,.16)'),
+      actionButton('remove',t('artifacts.action_remove','Remove matches'),t('artifacts.action_remove_desc','MAiC removes matches on a uniform background and ignores confirmed perimeter matches when calculating the crop.'),'rgba(168,85,247,.16)'),
       actionButton('exclude',t('artifacts.action_protect','Protect matches'),t('artifacts.action_protect_desc','Matching content is never removed as a logo or page number.'),'rgba(245,158,11,.14)'));
     panel.append(actionRow);
     const compatible=S.artifactProfiles.filter(profile=>profile.action===draft.action);
@@ -3577,7 +3577,7 @@ function _convFooterState(){
   const loading=sources.filter(source=>!Array.isArray((S.convScanned||{})[source])).length;
   // Count affected input files, including equal relative names in two volumes.
   const noCrop=files.filter(file=>(S.convExclusions||{})[file.relPath]?.['no-crop']).length;
-  const customCrop=files.filter(file=>(S.convCustomCrop||{})[file.relPath]).length;
+  const customCrop=files.filter(file=>(S.convCustomCrop||{})[file.path]).length;
   const excluded=files.filter(file=>(S.convExcluded||{})[file.relPath]).length;
   const scanned=sources.includes(S.convExpandedSource)?(S.convScanned||{})[S.convExpandedSource]:null;
   const viewed=scanned&&S.convViewIdx!==null&&S.convViewIdx>=0?scanned[S.convViewIdx]:null;
@@ -4994,6 +4994,8 @@ async function _convLoadSource(path,pending){
     if(r.ok){
       S.convScanned[path]=r.files||[];
       const files=S.convScanned[path];
+      const savedGeometry=S._convSavedGeometry||(S._convSavedGeometry={});
+      savedGeometry[path]=Object.keys(r['custom-crop']||{}).length>0||Object.keys(r['extra-margin']||{}).length>0;
       const hadBookmarksBefore=files.some(f=>!!S.convBookmarks[f.relPath]);
       let loadedBookmarks=0;
       const firstRelByFolder=_convFirstRelByFolder(files);
@@ -5008,22 +5010,18 @@ async function _convLoadSource(path,pending){
           S.convExclusions[f.relPath]={'no-crop':true};
         }
       });
-      // Load custom-crop from sidecar
-      if(r['custom-crop']){
-        Object.entries(r['custom-crop']).forEach(([k,v])=>{
-          if(!S.convCustomCrop[k])S.convCustomCrop[k]=v;
-        });
+      for(const file of files){
+        for(const [rules,saved] of [[S.convCustomCrop,r['custom-crop']],[S.convExtraMargin,r['extra-margin']]]){
+          const legacy=rules[file.relPath];
+          if(S.convSources.length===1&&legacy){
+            rules[file.path]??=legacy;
+            delete rules[file.relPath];
+          }
+          if(saved?.[file.relPath])rules[file.path]??=saved[file.relPath];
+        }
       }
-      if(r['custom-split']){
-        Object.entries(r['custom-split']).forEach(([k,v])=>{
-          if(!S.convCustomSplit[k])S.convCustomSplit[k]=v;
-        });
-      }
-      // Load extra-margin from sidecar
-      if(r['extra-margin']){
-        Object.entries(r['extra-margin']).forEach(([k,v])=>{
-          if(!S.convExtraMargin[k]){S.convExtraMargin[k]=v;}
-        });
+      for(const [key,value] of Object.entries(r['custom-split']||{})){
+        S.convCustomSplit[key]??=value;
       }
       // Load edit-ops from sidecar
       if(r['edit-ops']){
@@ -5105,7 +5103,7 @@ async function _convDetectSpreads(source,isCurrent=()=>S.convSources.includes(so
     (Array.isArray(r.applied)?r.applied:[]).forEach(rel=>{
       const rp=_convNormPath(rel);
       if(!rp||S.convExclusions[rp])return;
-      _convToggleNoCrop(rp,true);
+      _convToggleNoCrop(rp,true,source);
       changed=true;
     });
     if(changed)render();
@@ -5113,23 +5111,30 @@ async function _convDetectSpreads(source,isCurrent=()=>S.convSources.includes(so
   }catch(e){console.error(e);}
   return false;
 }
-// Write one source's whole per-page state back to its sidecar. Every key goes
-// along: the endpoint replaces what it is given and drops what it is not.
+function _convPageGeometry(files){
+  const crops={},margins={};
+  for(const file of files){
+    const crop=S.convCustomCrop[file.path],margin=S.convExtraMargin[file.path];
+    if(crop)crops[file.relPath]=crop;
+    if(margin)margins[file.relPath]={...margin,color:margin.color||S._convExtraMarginColor};
+  }
+  return {'custom-crop':crops,'extra-margin':margins};
+}
+// Write one source's per-page state back to its sidecar.
 async function _convSaveSidecarForSource(src){
   const files=S.convScanned[src]||[];
   if(!files.length)return false;
   const relPaths=new Set(files.map(f=>f.relPath));
   const normRelPaths=new Set(files.map(f=>_convNormPath(f.relPath)));
   const nc=Object.entries(S.convExclusions).filter(([k,v])=>v['no-crop']&&relPaths.has(k)).map(([k])=>k);
-  const cc={};Object.entries(S.convCustomCrop).forEach(([k,v])=>{if(relPaths.has(k))cc[k]=v;});
   const cs={};Object.entries(S.convCustomSplit).forEach(([k,v])=>{if(relPaths.has(k))cs[k]=v;});
   const ex=Object.keys(S.convExcluded).filter(k=>relPaths.has(k));
-  const em={};Object.entries(S.convExtraMargin).forEach(([k,v])=>{if(relPaths.has(k))em[k]={...v,color:v.color||S._convExtraMarginColor};});
   const eo={};Object.entries(S.convEditOps).forEach(([k,v])=>{if(relPaths.has(k)&&v&&v.length)eo[k]=v;});
   const bms=Object.entries(S.convBookmarks||{}).filter(([k,name])=>relPaths.has(k)&&String(name||'').trim()).map(([relPath,name])=>({relPath,name}));
   const wm=_convWatermarkMatchList(src).filter(rel=>normRelPaths.has(_convNormPath(rel)));
   try{
-    const saved={source:src,'no-crop':nc,'custom-crop':cc,'custom-split':cs,'excluded':ex,'bookmarks':bms,'extra-margin':em,'edit-ops':eo};
+    const saved={source:src,'no-crop':nc,'custom-split':cs,'excluded':ex,'bookmarks':bms,'edit-ops':eo,
+      ..._convPageGeometry(files)};
     if(_convIsWatermarkReviewed(src))saved['watermark-matches']=wm;
     const response=await apiPost('/api/crop-sidecar/save',saved);
     const result=await response.json();
@@ -5145,25 +5150,16 @@ async function _convSaveSidecarForSource(src){
 }
 function _resetCropData(){S.convExclusions={};S.convCustomCrop={};S.convCustomSplit={};S.convExcluded={};S.convExtraMargin={};S.convEditOps={};S.convWatermarkMatches={};S.convWatermarkReviewed={};_invalidateCropCaches();
   sessionStorage.removeItem('mcs_convExclusions');sessionStorage.removeItem('mcs_convExcluded');sessionStorage.removeItem('mcs_convCustomCrop');sessionStorage.removeItem('mcs_convCustomSplit');sessionStorage.removeItem('mcs_convExtraMargin');sessionStorage.removeItem('mcs_convEditOps');sessionStorage.removeItem('mcs_convWatermarkMatches');sessionStorage.removeItem('mcs_convWatermarkReviewed');}
-function _convClearEditCropForRel(relPath){
-  const rp=_convNormPath(relPath);
-  if(!rp)return;
-  const key=String(S._editCropKey||'');
-  if(key&&key.includes('|'+rp+'|')){
-    S._editCrop=null;
-    S._editCropKey='';
-  }
-}
-function _convToggleNoCrop(relPath,forceEnable){
+function _convToggleNoCrop(relPath,forceEnable,source=S.convExpandedSource){
   const rp=_convNormPath(relPath);
   if(!rp)return;
   const cur=!!(S.convExclusions[rp]&&S.convExclusions[rp]['no-crop']);
   const next=(typeof forceEnable==='boolean')?forceEnable:!cur;
   if(next){
     S.convExclusions[rp]={'no-crop':true};
-    if(S.convCustomCrop[rp])delete S.convCustomCrop[rp];
+    const file=(S.convScanned[source]||[]).find(file=>file.relPath===rp);
+    if(file)delete S.convCustomCrop[file.path];
     if(S.convCustomSplit[rp])delete S.convCustomSplit[rp];
-    _convClearEditCropForRel(rp);
   } else {
     delete S.convExclusions[rp];
     if(S.convCustomSplit[rp])delete S.convCustomSplit[rp];
@@ -5237,31 +5233,30 @@ async function _convStartPreparedConversion(sources=[...S.convSources]){
   render();
   // Step 1: Save crop data for each source
   const allExcl=Object.entries(S.convExclusions).filter(([k,v])=>v['no-crop']);
-  const allCC=Object.entries(S.convCustomCrop);
   const allCS=Object.entries(S.convCustomSplit);
-  const allEM=Object.entries(S.convExtraMargin);
   const allEO=Object.entries(S.convEditOps);
+  const perSourceCrop={};
   for(const src of sources){
     const files=S.convScanned[src]||[];
     const relPaths=new Set(files.map(f=>f.relPath));
     const normRelPaths=new Set(files.map(f=>_convNormPath(f.relPath)));
     const nc=allExcl.filter(([k])=>relPaths.has(k)).map(([k])=>k);
-    const cc={};allCC.forEach(([k,v])=>{if(relPaths.has(k))cc[k]=v;});
     const splits={};allCS.forEach(([k,v])=>{if(relPaths.has(k))splits[k]=v;});
-    const em={};allEM.forEach(([k,v])=>{if(relPaths.has(k))em[k]={...v,color:v.color||S._convExtraMarginColor};});
     const eo={};allEO.forEach(([k,v])=>{if(relPaths.has(k)&&v&&v.length)eo[k]=v;});
     const ex2=Object.keys(S.convExcluded).filter(k=>relPaths.has(k));
     const bms=Object.entries(S.convBookmarks||{}).filter(([k,name])=>relPaths.has(k)&&String(name||'').trim()).map(([relPath,name])=>({relPath,name}));
     const wm=_convWatermarkMatchList(src).filter(rel=>normRelPaths.has(_convNormPath(rel)));
-    if(nc.length||Object.keys(cc).length||Object.keys(splits).length||ex2.length||bms.length||Object.keys(em).length||Object.keys(eo).length||wm.length||_convIsWatermarkReviewed(src)){
-      const saved={source:src,'no-crop':nc,'custom-crop':cc,'custom-split':splits,'excluded':ex2,'bookmarks':bms,'extra-margin':em,'edit-ops':eo};
+    const geometry=_convPageGeometry(files);
+    perSourceCrop[src]={'no-crop':nc,...geometry};
+    if(S._convSavedGeometry?.[src]||nc.length||Object.keys(geometry['custom-crop']).length||Object.keys(splits).length||ex2.length||bms.length||
+      Object.keys(geometry['extra-margin']).length||Object.keys(eo).length||wm.length||_convIsWatermarkReviewed(src)){
+      const saved={source:src,...perSourceCrop[src],'custom-split':splits,'excluded':ex2,'bookmarks':bms,'edit-ops':eo};
       if(_convIsWatermarkReviewed(src))saved['watermark-matches']=wm;
       const response=await apiPost('/api/crop-sidecar/save',saved);
       const result=await response.json();
       if(!response.ok||!result.ok)throw new Error(result.error||'Sidecar save failed');
     }
   }
-  // Step 2: Build per-source crop data
   // Resolve real KCC profile key (entry_key -> profile_key)
   let _kccProfileKey = S.convProfile;
   if(S.convProfiles){
@@ -5269,15 +5264,7 @@ async function _convStartPreparedConversion(sources=[...S.convSources]){
       if(g[S.convProfile]) _kccProfileKey = g[S.convProfile].profile_key || S.convProfile;
     });
   }
-  const perSourceCrop={};
-  for(const src of sources){
-    const files=S.convScanned[src]||[];
-    const relPaths=new Set(files.map(f=>f.relPath));
-    const nc=allExcl.filter(([k])=>relPaths.has(k)).map(([k])=>k);
-    const cc={};allCC.forEach(([k,v])=>{if(relPaths.has(k))cc[k]=v;});
-    if(nc.length||Object.keys(cc).length) perSourceCrop[src]={'no-crop':nc,'custom-crop':cc};
-  }
-  // Step 3: Start conversion
+  // Start conversion with the same crop and margins that were saved.
   const body={
     sources, profile:_kccProfileKey, format:S.convFormat,
     output_dir:S.convOutputDir, title:S.convTitle, author:S.convAuthor,
@@ -5306,7 +5293,7 @@ async function _convStartPreparedConversion(sources=[...S.convSources]){
     auto_balance_margin_unit:(parseInt(S.convAutoBalanceMode)||0)===1?((S.convAutoBalanceMarginUnit||'px')==='pct'?'pct':'px'):'px',
     auto_balance_margin_px:(parseInt(S.convAutoBalanceMode)||0)===1&&((S.convAutoBalanceMarginUnit||'px')!=='pct')?(parseInt(S.convAutoBalanceMarginPx)||0):0,
     auto_balance_margin_pct:(parseInt(S.convAutoBalanceMode)||0)===1&&((S.convAutoBalanceMarginUnit||'px')==='pct')?(parseFloat(S.convAutoBalanceMarginPct)||0):0,
-    kindle_doc_type:S.convKindleDocType==='pdoc'?'pdoc':'ebok',
+    kindle_doc_type:S.convKindleDocType==='ebok'?'ebok':'pdoc',
     gamma:parseFloat(S.convGamma)||0, no_autocontrast:S.convNoAutocontrast,
     color_autocontrast:S.convColorAutocontrast, autolevel:S.convAutolevel,
     borders_color:S.convBordersColor, force_color:S.convForceColor,
@@ -5395,7 +5382,7 @@ function renderConvert(app){
         onClick:e=>{e.stopPropagation();
           // Remove crop data only for this source's files
           const removedFiles=S.convScanned[s]||[];
-          removedFiles.forEach(f=>{if(f.relPath){delete S.convExclusions[f.relPath];delete S.convCustomCrop[f.relPath];delete S.convCustomSplit[f.relPath];delete S.convExcluded[f.relPath];delete S.convBookmarks[f.relPath];delete S.convBookmarkOrigin[f.relPath];}});
+          removedFiles.forEach(f=>{if(f.relPath){delete S.convExclusions[f.relPath];delete S.convCustomCrop[f.path];delete S.convExtraMargin[f.path];delete S.convCustomSplit[f.relPath];delete S.convExcluded[f.relPath];delete S.convBookmarks[f.relPath];delete S.convBookmarkOrigin[f.relPath];}});
           _convForgetSource(s);
           S.convSources.splice(i,1);delete S.convScanned[s];
           delete S.convWatermarkMatches[s];delete S.convWatermarkReviewed[s];
@@ -5511,7 +5498,7 @@ function renderConvert(app){
                 const globalIdx=scanned.indexOf(f);
                 const thumbUrl=API+'/api/convert/serve-thumb?path='+encodeURIComponent(f.path);
                 const isNoCrop=!!(S.convExclusions[f.relPath]&&S.convExclusions[f.relPath]['no-crop']);
-                const isCustomCrop=!!S.convCustomCrop[f.relPath];
+                const isCustomCrop=!!S.convCustomCrop[f.path];
                 const isExcluded=!!S.convExcluded[f.relPath];
                 const watermarkCount=S.convMaicWatermarks
                   ?Math.max(0,Number((((S.convWatermarkMatches||{})[src]||{})[_convNormPath(f.relPath)])||0)):0;
@@ -5531,7 +5518,7 @@ function renderConvert(app){
                       _convToggleExcluded(f.relPath);
                     } else {
                       if(!_cropFeatureEnabled)return;
-                      _convToggleNoCrop(f.relPath);
+                      _convToggleNoCrop(f.relPath,undefined,src);
                     }
                     render();
                   }});
@@ -5555,7 +5542,7 @@ function renderConvert(app){
                     background:'rgba(234,179,8,0.14)',border:'1px solid rgba(250,204,21,0.38)'
                   }},'\u25C7 '+t('conv.watermark_badge','Watermark')));
                 }
-                const _isExtraMargin=!!(S.convExtraMargin[f.relPath]&&(S.convExtraMargin[f.relPath].top||S.convExtraMargin[f.relPath].bottom||S.convExtraMargin[f.relPath].left||S.convExtraMargin[f.relPath].right));
+                const _isExtraMargin=!!(S.convExtraMargin[f.path]&&(S.convExtraMargin[f.path].top||S.convExtraMargin[f.path].bottom||S.convExtraMargin[f.path].left||S.convExtraMargin[f.path].right));
                 if(_isExtraMargin){info.append(h('div',{style:{fontSize:'0.6rem',color:'rgb(34,197,94)',fontWeight:'500',marginTop:'1px'}},'+ Margin'));}
                 const _hasEditOps=!!(S.convEditOps[f.relPath]&&S.convEditOps[f.relPath].length);
                 if(_hasEditOps){info.append(h('div',{style:{fontSize:'0.6rem',color:'var(--orange)',fontWeight:'500',marginTop:'1px'}},'\u270E Edit'));}
@@ -5631,7 +5618,7 @@ function renderConvert(app){
   const _cvScanned=S.convExpandedSource?S.convScanned[S.convExpandedSource]:null;
   const _cvFile=(_cvScanned&&S.convViewIdx!==null&&S.convViewIdx>=0)?_cvScanned[S.convViewIdx]:null;
   const _cvRel=_cvFile?_convNormPath(_cvFile.relPath):'';
-  const _cropEnabled=_cvFile&&_cropFeatureEnabled;
+  const _cropEnabled=_cvFile&&(_cropFeatureEnabled||!!S.convCustomCrop[_cvFile.path]);
   const _isNoCrop=!!(_cvFile&&S.convExclusions[_cvFile.relPath]&&S.convExclusions[_cvFile.relPath]['no-crop']);
   const _isExcludedCanvas=!!(_cvFile&&S.convExcluded[_cvFile.relPath]);
   const _previewReqBase=_cvFile?_convBuildPreviewRequest(_cvFile):null;
@@ -5750,7 +5737,7 @@ function renderConvert(app){
     bmBtn.append(h('span',{},_hasBm?S.convBookmarks[_bmKey]:'Bookmark'));
     tb.append(bmBtn);
     // Extra Margin button
-    const _emKey=_cvFile.relPath;
+    const _emKey=_cvFile.path;
     const _hasEm=!!(S.convExtraMargin[_emKey]&&(S.convExtraMargin[_emKey].top||S.convExtraMargin[_emKey].bottom||S.convExtraMargin[_emKey].left||S.convExtraMargin[_emKey].right));
     const emBtn=h('button',{style:{display:'flex',alignItems:'center',gap:'0.3rem',padding:'0.25rem 0.6rem',
       borderRadius:'var(--radius-xs)',fontSize:'0.7rem',fontWeight:'500',cursor:'pointer',transition:'all .2s',
@@ -5786,7 +5773,7 @@ function renderConvert(app){
         background:watermarkActive?'rgba(168,85,247,0.14)':'var(--glass2)',
         border:watermarkActive?'1px solid rgba(168,85,247,0.45)':'1px solid var(--glass-border)',
         color:watermarkActive?'rgb(192,132,252)':'var(--text3)'},
-        title:t('conv.watermark_button_hint','Teach maic a recurring watermark from this source'),onClick:()=>{
+        title:t('conv.watermark_button_hint','Teach MAiC a recurring watermark from this source'),onClick:()=>{
           const open=!S._convWatermarkMenuOpen;
           S._convEditMode=false;S._convFolioMenuOpen=false;S._convFolioMode=null;S._convFolioDraft=null;
           S._convWatermarkMenuOpen=open;S._convWatermarkCapture=open;S._convWatermarkDraft=null;
@@ -5910,7 +5897,7 @@ function renderConvert(app){
   let setupMarginPicker=null;
   // Extra Margin inline editor
   if(_cvFile&&S._convExtraMarginEdit){
-    const emKey=_cvFile.relPath;
+    const emKey=_cvFile.path;
     const emCur=S.convExtraMargin[emKey]||{top:0,bottom:0,left:0,right:0};
     // Sync global color picker from per-image color when opening editor
     if(emCur.color){S._convExtraMarginColor=emCur.color;localStorage.setItem('mcs_convExtraMarginColor',emCur.color);}
@@ -6344,11 +6331,11 @@ function renderConvert(app){
         const natW=s1.img.naturalWidth,natH=s1.img.naturalHeight;
         let ec={left:0,right:natW-1,top:0,bottom:natH-1};
         if(!_isNoCrop){
-          const key=natW+'x'+natH+'|'+(_cvFile.relPath||'')+'|N';
+          const key=natW+'x'+natH+'|'+(_cvFile.path||'')+'|N';
           let local=null;
           if(S._editCrop&&S._editCropKey===key)local=S._editCrop;
           if(!local){
-            const cc=S.convCustomCrop[_cvFile.relPath];
+            const cc=S.convCustomCrop[_cvFile.path];
             if(cc&&cc.width===natW&&cc.height===natH)local=cc;
           }
           if(local)ec=local;
@@ -6496,9 +6483,9 @@ function renderConvert(app){
           const _effectiveCrop=()=>{
             const natW=Math.max(1,parseInt(dataN.width,10)||0);
             const natH=Math.max(1,parseInt(dataN.height,10)||0);
-            const key=natW+'x'+natH+'|'+(_cvFile.relPath||'')+'|N';
+            const key=natW+'x'+natH+'|'+(_cvFile.path||'')+'|N';
             if(S._editCrop&&S._editCropKey===key)return S._editCrop;
-            const cc=S.convCustomCrop[_cvFile.relPath];
+            const cc=S.convCustomCrop[_cvFile.path];
             if(cc&&cc.width===natW&&cc.height===natH)return cc;
             return dataN.crop;
           };
@@ -6511,7 +6498,7 @@ function renderConvert(app){
               const regs=_convGetSplitRegionsForCrop(dataN.width,dataN.height,ec);
               _applyPairGapFromCrop(ec,regs,{natW:dataN.width,natH:dataN.height});
               if(_cropEnabled&&!_isNoCrop){
-                _drawCropOverlayPairSplit([{...s2,onEditCrop:_applyPairGapFromCrop},{...s1}],dataN,_cvFile.relPath);
+                _drawCropOverlayPairSplit([{...s2,onEditCrop:_applyPairGapFromCrop},{...s1}],dataN,_cvFile.path);
               }else{
                 const previewRegs=_convGetPreviewSplitRegionsForCrop(dataN.width,dataN.height,{
                   left:0,right:dataN.width-1,top:0,bottom:dataN.height-1
@@ -6533,7 +6520,7 @@ function renderConvert(app){
             const tryDraw=()=>{
               if(slot.img.naturalWidth>0&&slot.img.naturalHeight>0){
                 slot.sync();
-                if(_cropEnabled&&!_isNoCrop)_drawCropOverlay(slot.wrap,slot.img,data,_cvFile.relPath);
+                if(_cropEnabled&&!_isNoCrop)_drawCropOverlay(slot.wrap,slot.img,data,_cvFile.path);
                 _drawPageNumberRemovalMasks(slot.wrap,data,null);
                 _drawWatermarkRemovalMasks(slot.wrap,data,null);
               }
@@ -6586,7 +6573,7 @@ function renderConvert(app){
     } else {
       // Image with zoom/pan - wrapped in container for crop overlay
       const imgTransform=`translate(${S.convViewX}px,${S.convViewY}px) scale(${S.convViewScale})`;
-      const _emData=!_singleSplitUnifiedView&&_cvFile?S.convExtraMargin[_cvFile.relPath]:null;
+      const _emData=!_singleSplitUnifiedView&&_cvFile?S.convExtraMargin[_cvFile.path]:null;
       const _hasExtraMargin=!!(_emData&&((_emData.top||0)+(_emData.bottom||0)+(_emData.left||0)+(_emData.right||0))>0);
       const imgFrame=_singleSplitUnifiedView?h('div',{style:{position:'relative',display:'flex',alignItems:'center',justifyContent:'center',
         width:'auto',height:'auto',maxWidth:'98%',maxHeight:'98%',overflow:'hidden',borderRadius:'var(--radius-xs)',
@@ -6612,7 +6599,7 @@ function renderConvert(app){
         imgWrap.style.transform='none';
       };
       if(_hasExtraMargin&&(!_cropEnabled||_isNoCrop||_isExcludedCanvas)){
-        const _applyMargin=()=>{_applyExtraMarginFrame(img,_cvFile.relPath,_syncWrap);};
+        const _applyMargin=()=>{_applyExtraMarginFrame(img,_cvFile.path,_syncWrap);};
         img.addEventListener('load',_applyMargin);
         if(img.complete&&img.naturalWidth>0)_applyMargin();
       }
@@ -6673,11 +6660,11 @@ function renderConvert(app){
         if(!(natW>0&&natH>0))return;
         let ec={left:0,right:natW-1,top:0,bottom:natH-1};
         if(!_isNoCrop){
-          const key=natW+'x'+natH+'|'+(_cvFile.relPath||'')+'|N';
+          const key=natW+'x'+natH+'|'+(_cvFile.path||'')+'|N';
           let local=null;
           if(S._editCrop&&S._editCropKey===key)local=S._editCrop;
           if(!local){
-            const cc=S.convCustomCrop[_cvFile.relPath];
+            const cc=S.convCustomCrop[_cvFile.path];
             if(cc&&cc.width===natW&&cc.height===natH)local=cc;
           }
           if(local)ec=local;
@@ -6992,7 +6979,7 @@ function renderConvert(app){
                   _drawCropOverlayPairSplit([{
                     wrap:imgWrap,img,variant:_activeVariant,renderVariant:_activeVariant,
                     onEditCrop:_singleSplitUnifiedView?_applySingleSplitFromCrop:null
-                  }],data,_cvFile.relPath);
+                  }],data,_cvFile.path);
                 }else{
                   const regs=_convGetPreviewSplitRegionsForCrop(data.width,data.height,{
                     left:0,right:data.width-1,top:0,bottom:data.height-1
@@ -7001,7 +6988,7 @@ function renderConvert(app){
                   if(region){_drawPageNumberRemovalMasks(imgWrap,data,region);_drawWatermarkRemovalMasks(imgWrap,data,region);}
                 }
               } else {
-                if(_cropEnabled&&!_isNoCrop)_drawCropOverlay(imgWrap,img,data,_cvFile.relPath);
+                if(_cropEnabled&&!_isNoCrop)_drawCropOverlay(imgWrap,img,data,_cvFile.path);
                 _drawPageNumberRemovalMasks(imgWrap,data,null);
                 _drawWatermarkRemovalMasks(imgWrap,data,null);
               }
@@ -7367,7 +7354,7 @@ function renderConvert(app){
       const dismiss=h('button',{title:dismissLabel,'aria-label':dismissLabel,
         style:{flexShrink:0,width:'28px',height:'28px',padding:0,background:'transparent',
           border:'1px solid var(--glass-border)',borderRadius:'var(--radius-xs)',color:'var(--text3)',cursor:'pointer',fontSize:'1.1rem'},
-        onClick:()=>{_dismissedModuleNotices.add(id);_persistDismissedModuleNotices();render();}},'×');
+        onClick:()=>{_dismissedModuleNotices.add(id);_persistDismissedModuleNotices();render();}},'├Ч');
       item.append(row,dismiss);
       banner.append(item);
     });
@@ -7407,7 +7394,7 @@ function renderConvert(app){
     const _allFmts=['Auto','EPUB','EPUB maic','MOBI','MOBI+EPUB','KFX','KFX maic','KFX + MOBI maic','MOBI maic','KFX (+sdr)','CBZ','PDF','EPUB-200MB','MOBI+EPUB-200MB'];
     // Everything else is KCC writing the book, so without KCC there is nothing
     // behind those entries. 'KFX maic' writes its own container but through the
-    // bundled kfxlib, whose absence means the source archive is incomplete.
+    // bundled kfxlib, which is a separate download and may also be absent.
     const _nativeFmts=['EPUB maic','MOBI maic','KFX maic','KFX + MOBI maic'];
     const _offeredFmts=S.convNativeOnly?_nativeFmts:_allFmts;
     // A format kept from a preset or a previous run may not be on offer any
@@ -7487,7 +7474,7 @@ function renderConvert(app){
   };
   const _stateSpan=state=>h('span',{style:{fontSize:'0.55rem',color:'var(--accent)',marginLeft:'0.15rem'}},state);
   const _isNativeFmt=_isNativeFormat(S.convFormat);
-  const _nativeTip=t('conv.tip.native_ignored','Not used by native maic formats.\nPages are cropped, split and sized by maic itself, without KCC.');
+  const _nativeTip=t('conv.tip.native_ignored','Not used by native maic formats.\nPages are cropped, split and sized by MAiC itself, without KCC.');
   const _gateNative=el=>_isNativeFmt?_convDisableControl(el,_nativeTip):el;
 
   // Encoding-normalized comment.
@@ -7529,7 +7516,7 @@ function renderConvert(app){
   const _splitterDisabled=_isKfxFmt||_isNativeFmt;
   const _splitterEl=mkTri('Spread splitter',_splitterDisabled?0:S.convSplitter,v=>{if(!_splitterDisabled){S.convSplitter=v;}render();},
     {0:'Off',1:'Rotate',2:'Split+Rot'},
-    _splitterDisabled?(_isNativeFmt?t('conv.tip.spread_splitter_maic','Spread splitter is disabled for this format.\nmaic decides from the page itself: wider than 1.16 it is a spread and is cut in half; past 1.8 it is a panorama and is turned instead, unless No rotate is on — then that one is cut too.\nThe preview follows the same rule.'):t('conv.tip.spread_splitter_kfx','Spread splitter is disabled for this format.\nSpreads are handled natively as wide images.')):t('conv.tip.spread_splitter','○ Off — No spread processing.\n◑ Rotate — Spreads will be rotated.\n● Split+Rotate — Displayed twice: first split, then rotated.'));
+    _splitterDisabled?(_isNativeFmt?t('conv.tip.spread_splitter_maic','Spread splitter is disabled for this format.\nMAiC decides from the page itself: wider than 1.16 it is a spread and is cut in half; past 1.8 it is a panorama and is turned instead, unless No rotate is on — then that one is cut too.\nThe preview follows the same rule.'):t('conv.tip.spread_splitter_kfx','Spread splitter is disabled for this format.\nSpreads are handled natively as wide images.')):t('conv.tip.spread_splitter','○ Off — No spread processing.\n◑ Rotate — Spreads will be rotated.\n● Split+Rotate — Displayed twice: first split, then rotated.'));
   if(_splitterDisabled)_convDisableControl(_splitterEl);
   grid.append(_splitterEl);
   const _panelEl=mkTri('Panel View 4/2/HQ',_isKfxFmt?0:S.convHQ,v=>{if(!_isKfxFmt){S.convHQ=v;}},{0:'4-panel',1:'2-panel',2:'4-panel HQ'},
@@ -7605,15 +7592,15 @@ function renderConvert(app){
     :mkTri('JPEG/PNG/mozJpeg',S.convForcePNG,v=>{S.convForcePNG=v;},{0:'JPEG',1:'PNG',2:'mozJpeg'},_jpegTip));
   grid.append(_gateNative(mkTri('Cropping mode',S.convCropping,v=>{S.convCropping=v;},{0:'Off',1:'Margins',2:'M+Pages'},
     t('conv.tip.cropping_mode','○ Disabled.\n◑ Margins — Crop margins only.\n● Margins + page numbers.'))));
-  grid.append(mkCheck(t('conv.maic_crop','maic crop'),S.convMaicCrop,v=>{S.convMaicCrop=v;_invalidateCropCaches();},
-    t('conv.tip.maic_crop','Crop safe page margins with the maic algorithm before KCC. The result is shown directly in preview.')));
+  grid.append(mkCheck(t('conv.maic_crop','MAiC crop'),S.convMaicCrop,v=>{S.convMaicCrop=v;_invalidateCropCaches();},
+    t('conv.tip.maic_crop','Crop safe page margins with the MAiC algorithm before KCC. The result is shown directly in preview.')));
   grid.append(mkCheck(t('conv.maic_watermarks','Remove watermarks'),S.convMaicWatermarks,v=>{
     S.convMaicWatermarks=v;
     if(!v){S._convWatermarkMenuOpen=false;S._convWatermarkCapture=false;S._convWatermarkDraft=null;S._convWatermarkMessage='';}
     else setTimeout(()=>_convAutoScanWatermarks(S.convSources),0);
     _invalidateCropCaches();
-  },t('conv.tip.maic_watermarks','Use your taught watermark samples when calculating the maic crop. Open a page preview to add a sample.')));
-  grid.append(mkCheck(t('conv.maic_page_numbers','maic page-number cleanup'),S.convMaicPageNumbers,v=>{
+  },t('conv.tip.maic_watermarks','Use your taught watermark samples when calculating the MAiC crop. Open a page preview to add a sample.')));
+  grid.append(mkCheck(t('conv.maic_page_numbers','MAiC page-number cleanup'),S.convMaicPageNumbers,v=>{
     S.convMaicPageNumbers=v;_invalidateCropCaches();
     S.convPageNumberMatches={};
     if(v)S.convSources.forEach(scope=>_convScanPageNumbers(scope).catch(error=>console.error(error)));
@@ -7652,7 +7639,7 @@ function renderConvert(app){
     v=>{if(_seamFmt){S.convSpreadPreviewMode=v;}},
     {0:t('conv.state.off','Off'),1:t('conv.state.auto','Auto'),2:t('conv.state.always','Always')},
     _seamFmt
-      ?t('conv.tip.force_spread_preview','○ Off — leave every split unchanged.\n◑ Auto — inspect ink and continuity at the fold, and match one pixel only when Kindle is unlikely to offer Preview Double Page Spread on its own.\n● Always — match one pixel on every split spread.\nOnly source spreads that maic bisects are considered; ordinary facing pages and source files stay unchanged. EPUB reaches Kindle through Send-to-Kindle as KFX.')
+      ?t('conv.tip.force_spread_preview','○ Off — leave every split unchanged.\n◑ Auto — inspect ink and continuity at the fold, and match one pixel only when Kindle is unlikely to offer Preview Double Page Spread on its own.\n● Always — match one pixel on every split spread.\nOnly source spreads that MAiC bisects are considered; ordinary facing pages and source files stay unchanged. EPUB reaches Kindle through Send-to-Kindle as KFX.')
       :t('conv.tip.force_spread_preview_off','Only for the "KFX maic" and "EPUB maic" formats.'));
   if(!_seamFmt)_convDisableControl(_forceSpreadPreviewEl);
   grid.append(_forceSpreadPreviewEl);
@@ -7740,7 +7727,7 @@ function renderConvert(app){
     subControls.append(pmRow);
   }
   if(S.convMaicCrop){
-    subControls.append(_mkSlider(t('conv.maic_margin_pct','maic preserved margin'),parseFloat(S.convMaicMarginPct)||0,0,10,0.1,
+    subControls.append(_mkSlider(t('conv.maic_margin_pct','MAiC preserved margin'),parseFloat(S.convMaicMarginPct)||0,0,10,0.1,
       v=>`${(Math.round((parseFloat(v)||0)*10)/10).toFixed(1)} %`,
       v=>{S.convMaicMarginPct=Math.max(0,Math.min(10,parseFloat(v)||0));_invalidateCropCaches();}));
   }
@@ -7798,13 +7785,13 @@ function renderConvert(app){
     t('conv.tip.disable_processing','Do not process any image, ignore profile and processing options.')));
   grid2.append(_gateNative(mkCheck2('File Fusion',S.convFileFusion,v=>{S.convFileFusion=v;},
     t('conv.tip.file_fusion','Combines all selected files into a single file.\nHelpful for combining chapters into volumes.'))));
-  const _docTypeEl=mkDual2('Kindle doc type',S.convKindleDocType==='pdoc'?1:0,
+  const _docTypeEl=mkDual2('Kindle doc type',S.convKindleDocType==='ebok'?0:1,
     v=>{S.convKindleDocType=v===1?'pdoc':'ebok';},{0:'EBOK',1:'PDOC'},
-    t('conv.tip.kindle_doc_type','Set Kindle metadata doc type for MOBI/KFX output.\nOff: EBOK — Book type.\nOn: PDOC — Personal document.'));
+    t('conv.tip.kindle_doc_type','Use PDOC for sideloaded KFX/MOBI. With EBOK, Kindle may leave the library cover blank.'));
   if((S.convFormat||'').toUpperCase()==='EPUB MAIC')_convDisableControl(_docTypeEl);
   grid2.append(_docTypeEl);
   grid2.append(mkCheck2('No rotate',S.convNoRotate,v=>{S.convNoRotate=v;},
-    t('conv.tip.no_rotate','Do not rotate double page spreads.\nKCC formats: the spread splitter leaves a spread as it is instead of turning it.\nmaic formats: a panorama too wide to bisect is cut in half like any other spread.')));
+    t('conv.tip.no_rotate','Do not rotate double page spreads.\nKCC formats: the spread splitter leaves a spread as it is instead of turning it.\nMAiC formats: a panorama too wide to bisect is cut in half like any other spread.')));
   grid2.append(_gateNative(mkCheck2('Rotate First',S.convRotateFirst,v=>{S.convRotateFirst=v;},
     t('conv.tip.rotate_first','When spread splitter is active:\n○ Rotate Last — Rotated spread after split pages.\n● Rotate First — Rotated spread before split pages.'))));
   grid2.append(_gateNative(mkCheck2('Chunk size',S.convChunkSize>0,v=>{S.convChunkSize=v?195:0;render();},
@@ -7834,9 +7821,9 @@ function renderConvert(app){
     const files=S.convScanned[src]||[];
     const relPaths=new Set(files.map(f=>f.relPath));
     const srcNC=Object.entries(S.convExclusions).filter(([k,v])=>v['no-crop']&&relPaths.has(k));
-    const srcCC=Object.entries(S.convCustomCrop).filter(([k])=>relPaths.has(k));
+    const srcCC=files.filter(file=>S.convCustomCrop[file.path]);
     const srcEX=Object.entries(S.convExcluded).filter(([k])=>relPaths.has(k));
-    const srcEM=Object.entries(S.convExtraMargin).filter(([k,v])=>relPaths.has(k)&&(v.top||v.bottom||v.left||v.right));
+    const srcEM=files.filter(file=>{const v=S.convExtraMargin[file.path];return v&&(v.top||v.bottom||v.left||v.right);});
     const srcEO=Object.entries(S.convEditOps).filter(([k,v])=>relPaths.has(k)&&v&&v.length);
     const normRelPaths=new Set(files.map(f=>_convNormPath(f.relPath)));
     const srcWM=(S.convMaicWatermarks?Object.keys((S.convWatermarkMatches&&S.convWatermarkMatches[src])||{}):[])
@@ -7875,9 +7862,12 @@ function renderConvert(app){
         const r=await(await apiPost('/api/crop-sidecar/load',{path:br.path})).json();
         if(!r.ok){alert(r.error);return;}
         (r['no-crop']||[]).forEach(k=>{if(relPaths.has(k))S.convExclusions[k]={'no-crop':true};});
-        Object.entries(r['custom-crop']||{}).forEach(([k,v])=>{if(relPaths.has(k))S.convCustomCrop[k]=v;});
+        for(const file of files){
+          const crop=r['custom-crop']?.[file.relPath],margin=r['extra-margin']?.[file.relPath];
+          if(crop)S.convCustomCrop[file.path]=crop;
+          if(margin)S.convExtraMargin[file.path]=margin;
+        }
         (r['excluded']||[]).forEach(k=>{if(relPaths.has(k))S.convExcluded[k]=true;});
-        Object.entries(r['extra-margin']||{}).forEach(([k,v])=>{if(relPaths.has(k)){S.convExtraMargin[k]=v;}});
         Object.entries(r['edit-ops']||{}).forEach(([k,v])=>{if(relPaths.has(k)&&Array.isArray(v)&&v.length)S.convEditOps[k]=v;});
         const detected={};(r['watermark-matches']||[]).forEach(k=>{const rel=_convNormPath(k);if(normRelPaths.has(rel))detected[rel]=1;});
         S.convWatermarkMatches={...(S.convWatermarkMatches||{}),[src]:detected};
@@ -7892,7 +7882,7 @@ function renderConvert(app){
     btns.append(h('button',{style:{background:'var(--glass2)',border:'1px solid var(--glass-border)',borderRadius:'50%',
       width:'1.2rem',height:'1.2rem',display:'flex',alignItems:'center',justifyContent:'center',cursor:'pointer',color:'var(--text3)',transition:'all .2s',flexShrink:0},
       onClick:()=>{
-        files.forEach(f=>{if(f.relPath){delete S.convExclusions[f.relPath];delete S.convCustomCrop[f.relPath];delete S.convCustomSplit[f.relPath];delete S.convExcluded[f.relPath];delete S.convExtraMargin[f.relPath];delete S.convEditOps[f.relPath];}});
+        files.forEach(f=>{if(f.relPath){delete S.convExclusions[f.relPath];delete S.convCustomCrop[f.path];delete S.convCustomSplit[f.relPath];delete S.convExcluded[f.relPath];delete S.convExtraMargin[f.path];delete S.convEditOps[f.relPath];}});
         S.convWatermarkMatches={...(S.convWatermarkMatches||{}),[src]:{}};
         S.convWatermarkReviewed={...(S.convWatermarkReviewed||{}),[src]:true};
         _convRefreshPageNumberExclusions(src);
@@ -7914,11 +7904,11 @@ function renderConvert(app){
         tag.append(h('span',{},'\u2298 '+name));tag.append(h('span',{style:{opacity:'0.5'}},'\u2715'));
         tagGrid.append(tag);
       });
-      srcCC.forEach(([name])=>{
+      srcCC.forEach(({path,relPath:name})=>{
         const tag=h('span',{style:{display:'inline-flex',alignItems:'center',gap:'0.2rem',
           fontSize:'0.6rem',color:'var(--accent)',background:'rgba(110,170,255,0.08)',border:'1px solid rgba(110,170,255,0.2)',
           borderRadius:'var(--radius-xs)',padding:'0.1rem 0.35rem',cursor:'pointer'},
-          onClick:()=>{delete S.convCustomCrop[name];_invalidateCropCaches();render();}});
+          onClick:()=>{delete S.convCustomCrop[path];_invalidateCropCaches();render();}});
         tag.append(h('span',{},'\u2702 '+name));tag.append(h('span',{style:{opacity:'0.5'}},'\u2715'));
         tagGrid.append(tag);
       });
@@ -7930,11 +7920,11 @@ function renderConvert(app){
         tag.append(h('span',{},'\u2715 '+name));tag.append(h('span',{style:{opacity:'0.5'}},'\u2715'));
         tagGrid.append(tag);
       });
-      srcEM.forEach(([name])=>{
+      srcEM.forEach(({path,relPath:name})=>{
         const tag=h('span',{style:{display:'inline-flex',alignItems:'center',gap:'0.2rem',
           fontSize:'0.6rem',color:'rgb(34,197,94)',background:'rgba(34,197,94,0.08)',border:'1px solid rgba(34,197,94,0.2)',
           borderRadius:'var(--radius-xs)',padding:'0.1rem 0.35rem',cursor:'pointer'},
-          onClick:()=>{delete S.convExtraMargin[name];_invalidateCropCaches();render();}});
+          onClick:()=>{delete S.convExtraMargin[path];_invalidateCropCaches();render();}});
         tag.append(h('span',{},'+M '+name));tag.append(h('span',{style:{opacity:'0.5'}},'\u2715'));
         tagGrid.append(tag);
       });

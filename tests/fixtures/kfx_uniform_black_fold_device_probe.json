@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "reported_on": "2026-11-02",
+  "source": "H:/manga/Berserk/Berserk-19/Berserk Chapter 151/image170-171.jpg",
+  "converted_book": "H:/manga/Berserk/Berserk-19.kfx",
+  "converted_book_sha256": "a6c5af2305074b1a513eab730da618ffd3cc7e9a1305d1a21e8ca0f465b0cc30",
+  "half_size": [1358, 1920],
+  "observation_source": "User report after restarting the converter and rebuilding the entire volume in Auto mode; encoded JPEGs inspected locally",
+  "variant": "light_04px_010pct_008",
+  "correction_present_in_encoded_book": true,
+  "decoded_edge_medians": {
+    "right": {"signal": 7, "background": 0},
+    "left": {"signal": 8, "background": 0}
+  },
+  "preview": false,
+  "conclusion": "The weak signal is not sufficient for this uniform black fold. Berserk 10 positives cannot be generalized: its light variants also included four-column pixel matching, already positive in that book.",
+  "native_pipeline_probe": {
+    "reported_on": "2026-11-02",
+    "book": "Berserk-19-black-fold-native-pipeline.kfx",
+    "pipeline": "build_kfx_from_dir",
+    "reported_results": [
+      {"number": "00", "signal": "none", "preview": false},
+      {"number": "01", "signal": "8 / 4px / 10%", "preview": false},
+      {"number": "02", "signal": "32 / 4px / 10%", "preview": true, "visible_dashes": true, "acceptable_for_production": false}
+    ],
+    "later_variant_results": "not explicitly reported",
+    "geometry_report": "User sees top and bottom margins cropped on the second half; encoded pixels were verified complete, device/layout cause still unresolved",
+    "conclusion": "Level 32 can trigger preview but the 13-row dashes are unacceptable. No visually acceptable fix or device-confirmed crop fix yet."
+  },
+  "low_visibility_probe": {
+    "reported_on": "2026-11-03",
+    "book": "Berserk-19-black-fold-low-visibility.kfx",
+    "pipeline": "build_kfx_from_dir",
+    "half_size": [1358, 1920],
+    "reported_results": [
+      {"number": "03", "key": "thin32", "kind": "noise", "band_per_side": 1, "coverage_percent": 40, "shade": 32, "period": 128, "selected_rows_per_period": 51, "seed": 170171, "preview": true},
+      {"number": "06", "key": "edge_witness", "framing_report": "User reports correct framing with the edge markers; requests NoCrop without those diagnostic markers in the main application"}
+    ],
+    "other_variant_results": "not explicitly reported",
+    "user_visibility_assessment": "no quantitative visibility report for 03; the earlier long dashes were rejected",
+    "production_choice": "exact variant 03, without diagnostic edge markers; preserve explicit NoCrop"
+  }
+}

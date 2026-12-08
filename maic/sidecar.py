@@ -140,6 +140,8 @@ def load_sidecar(source: str, auto_migrate: bool = True) -> dict[str, Any]:
                 data["bookmarks"] = raw.get("bookmarks", raw.get("bookmarkAnchors", [])) or []
                 data["extra-margin"] = raw.get("extra-margin", {}) or {}
                 data["edit-ops"] = raw.get("edit-ops", {}) or {}
+                if "render-replacements" in raw:
+                    data["render-replacements"] = raw["render-replacements"]
                 data["watermark-matches"] = raw.get("watermark-matches", []) or []
                 data["_watermark-matches-saved"] = "watermark-matches" in raw
                 data["spread-scan"] = _normalize_spread_scan(raw.get("spread-scan"))
@@ -281,6 +283,8 @@ def load_sidecar(source: str, auto_migrate: bool = True) -> dict[str, Any]:
                 out["extra-margin"] = data["extra-margin"]
             if data.get("edit-ops"):
                 out["edit-ops"] = data["edit-ops"]
+            if "render-replacements" in data:
+                out["render-replacements"] = data["render-replacements"]
             if data.get("_watermark-matches-saved"):
                 out["watermark-matches"] = data["watermark-matches"]
             if data.get("spread-scan") is not None:
@@ -406,6 +410,8 @@ def save_sidecar(source: str,
         out["extra-margin"] = cur["extra-margin"]
     if cur.get("edit-ops"):
         out["edit-ops"] = cur["edit-ops"]
+    if "render-replacements" in cur:
+        out["render-replacements"] = cur["render-replacements"]
     if cur.get("_watermark-matches-saved"):
         out["watermark-matches"] = cur["watermark-matches"]
     if cur.get("spread-scan") is not None:

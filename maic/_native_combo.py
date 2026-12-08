@@ -160,7 +160,9 @@ def build_kfx_mobi_from_dir(
     title = title or meta["title"] or os.path.basename(str(source_dir).rstrip("/\\"))
     authors = authors or meta["authors"]
     language = language or meta["language"] or "en"
-    identity = content_identity(title, page_groups)
+    from ._render_replacements import apply_render_replacements
+    kfx_groups = apply_render_replacements(source_dir, page_groups, "kfx", reading_direction, _log)
+    identity = content_identity(title, kfx_groups)
     _log(
         "IDENTITY: asin=%s asset=%s cde=%s"
         % (identity["asin"], identity["asset_id"], cde_type)
@@ -176,7 +178,7 @@ def build_kfx_mobi_from_dir(
     _stage("Building KFX container", 90)
     _log("STAGE 1/2: KFX container")
     kfx_book = build_native_kfx_book(
-        page_groups,
+        kfx_groups,
         title=title,
         authors=authors,
         language=language,
@@ -190,7 +192,7 @@ def build_kfx_mobi_from_dir(
         toc_entries=toc_entries,
         image_fit="contain",
         reading_direction=reading_direction,
-        canvas=_content_canvas(page_groups),
+        canvas=_content_canvas(kfx_groups),
         page_list=True,
         log_fn=_log,
     )
@@ -201,6 +203,7 @@ def build_kfx_mobi_from_dir(
         raise UserWarning("Conversion interrupted.")
     _stage("Building MOBI container", 96)
     _log("STAGE 2/2: MOBI container from the same prepared pages")
+    page_groups = apply_render_replacements(source_dir, page_groups, "mobi", reading_direction, _log)
     _set_page_backgrounds(page_groups, borders_color, log_fn=_log)
     mobi_data = build_native_mobi_book(
         page_groups,

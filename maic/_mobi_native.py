@@ -177,12 +177,12 @@ body { display: block; margin: 0; padding: 0; }
 # whitespace between them; kindlegen then joins the head's own children
 # with "\r\n" rather than "\n", and closes straight from </head> into
 # <body> and from </body> into </html> with no break at all.  <title>'s
-# text is maic's own -- the bisection that tracked the chapter name down
+# text is MAiC's own -- the bisection that tracked the chapter name down
 # to this markup proved the title string itself is inert, and copying
 # kindlegen's "kcc-NNNN-kcc-x" would only be pretending to be kindlegen.
 #
 # The container div's "top" percentage is kindlegen's vertical centering
-# offset for an image shorter than its viewport.  Every image maic places
+# offset for an image shorter than its viewport.  Every image MAiC places
 # here is rendered to exactly fill its page's viewport (the <meta> and the
 # <img> share width and height), so that offset is always zero and kindlegen
 # itself omits the property rather than writing "top:0%" -- confirmed by
@@ -236,7 +236,7 @@ _MIME = {"jpg": "image/jpg", "png": "image/png", "gif": "image/gif"}
 # transcribed, not inferred.  calibre builds the string as
 # ``"{}-//*[@aid='{}']"`` (writer8/skeleton.py), with the leading letter being
 # 'P' for a chunk produced while inside the element and 'S' for one produced
-# after it closed; every chunk maic writes is the inside of a page's <body>,
+# after it closed; every chunk MAiC writes is the inside of a page's <body>,
 # so all of them are 'P'.  KindleUnpack reads the aid back out of that same
 # CNCX string as ``idtext[12:-2]`` (lib/mobi_k8proc.py) -- a slice that lands
 # on the aid only for exactly this twelve-character prefix and two-character
@@ -329,7 +329,7 @@ def build_markup(page_groups, toc_entries, reading_direction="rtl",
     its selector is ``P-//*[@aid='0']``, the body.  Without an aid on the
     body there is nothing for that selector to resolve to.
 
-    kindlegen puts an aid on every tag in its own recognised set; maic puts
+    kindlegen puts an aid on every tag in its own recognised set; MAiC puts
     one on the two elements the container actually refers to, and leaves the
     images bare rather than emitting identities nothing dereferences.
 
@@ -360,7 +360,7 @@ def build_markup(page_groups, toc_entries, reading_direction="rtl",
                 "body_aid": _aid(aid_counter),
                 "div_aid": _aid(aid_counter + 1),
                 # kindlegen aids the hidden spacer too, three to a page
-                # where maic had two.  An aid is what makes an element
+                # where MAiC had two.  An aid is what makes an element
                 # addressable at all in KF8, where a position is written
                 # pos:fid:off, so how many a page carries is how finely the
                 # page can be pointed at.
@@ -598,10 +598,10 @@ def build_resc(spread_properties, reading_direction="rtl", modified=None):
 # index into it.
 #
 # KF8 keeps the stylesheet inside the same stream as the markup and tells
-# them apart with FDST rather than storing it as a separate resource; maic
+# them apart with FDST rather than storing it as a separate resource; MAiC
 # follows suit and puts the stylesheet in flow 1.
 #
-# The part of this that is not obvious, and that maic got wrong until a
+# The part of this that is not obvious, and that MAiC got wrong until a
 # kindlegen-built volume was diffed against it, is what a skeleton and a
 # chunk actually are.  **A reader does not read a page out of the stream
 # whole.**  It takes the skeleton, splices each of the page's chunks back in
@@ -787,7 +787,7 @@ def split_text_records(text, size=TEXT_RECORD_SIZE):
 
     Staying on UTF-8 boundaries is what lets the overlap trailing entry stay
     empty: a record that ends mid-character would need the first bytes of the
-    split character copied into that entry. maic still writes the conventional
+    split character copied into that entry. MAiC still writes the conventional
     zero byte, alongside the separate NCX TBS entry in chaptered books.
 
     A cut point that lands mid-character always has a continuation byte
@@ -970,7 +970,7 @@ def _kindle_text_records(text, chapter_spans=None):
 # round-trip tests read each index back with tools/mobi_unpack.py, which was
 # written first and transcribed from libmobi, KindleUnpack and calibre.
 #
-# Every index maic writes fits one entry record and one CNCX record -- a
+# Every index MAiC writes fits one entry record and one CNCX record -- a
 # 300-page volume comes to a few kilobytes against a 64KB Palm record -- so
 # the builders assert that instead of paginating.  The assertions are real
 # checks, not comments: silently spilling into a second record while the
@@ -1013,13 +1013,13 @@ _INDX_TYPE_ENTRIES = 1
 # real index ends its groups with one, and tools/mobi_unpack.py refuses a
 # TAGX whose declared control byte count does not match the number of them.
 #
-# The masks are calibre's, bit for bit, for the tags maic writes.  Nothing in
+# The masks are calibre's, bit for bit, for the tags MAiC writes.  Nothing in
 # the reader forces a particular assignment -- TAGX declares it -- but these
 # are the only ones known to have been read by a Kindle, and the bit a tag
 # sits in is not something a structural round trip can check.  NCX tag 2 is
 # the chapter span, as calibre computes it and the KCC reference confirms.
 # 0b10000 (tag 6) was not a guess: it was read directly out of
-# Aposimz-01.mobi's own NCX TAGX table with
+# H:/manga/APOSIMZ/Aposimz-01.mobi's own NCX TAGX table with
 # tools/mobi_native_spike.py's index_facts, which is the same reference this
 # module's other masks were transcribed from, so tag 6 is pinned exactly the
 # way tags 1, 3 and 4 already are.
@@ -1272,7 +1272,7 @@ def _build_index(entries, tags, cncx):
     cncx_records, _offsets = _cncx_records(cncx)
     if len(cncx_records) > 1:
         raise ValueError(
-            "this index's CNCX needs %d records; maic's indices are small "
+            "this index's CNCX needs %d records; MAiC's indices are small "
             "enough for one and the writer does not paginate them"
             % len(cncx_records)
         )
@@ -1303,7 +1303,7 @@ def _build_index(entries, tags, cncx):
     idxt_length = len(_align(b"IDXT" + b"\0" * (2 * len(starts))))
     if len(body) + idxt_length > _INDX_RECORD_LIMIT:
         raise ValueError(
-            "%d index entries do not fit one record; maic's indices do and "
+            "%d index entries do not fit one record; MAiC's indices do and "
             "the writer does not paginate them" % len(entries)
         )
     struct.pack_into(">I", body, 20, len(body))
@@ -1387,7 +1387,7 @@ def build_frag_index(skeletons):
     from the end of the skeleton rather than from the start of the file.  The
     two forms are indistinguishable by inspection -- both are small integers
     that read back cleanly -- and reading tag 6 as absolute is exactly what
-    made maic's earlier output reconstruct into another page's markup.
+    made MAiC's earlier output reconstruct into another page's markup.
 
     The CNCX holds the selector for the element the chunk is spliced *into*:
     the page's <body>, named by the aid build_markup put on it.  The aid is
@@ -1443,8 +1443,8 @@ EXTH_CREATOR_MINOR = 206
 EXTH_CREATOR_BUILD = 207
 
 # 204 names the software that produced the book, and 200 means kindlegen.
-# maic is not kindlegen, and saying so is a deliberate claim rather than a
-# fact: it is the last field in a KCC volume that maic does not carry, and
+# MAiC is not kindlegen, and saying so is a deliberate claim rather than a
+# fact: it is the last field in a KCC volume that MAiC does not carry, and
 # the only one left that a device could plausibly gate reader behaviour on
 # -- a book that opens with no menu and no rotation is the symptom being
 # chased.  Nothing offline can test it; only hardware can say whether it
@@ -1453,8 +1453,8 @@ EXTH_CREATOR_BUILD = 207
 # volume's own, kindlegen 2.9.0.
 #
 # Everything else measured against that reference and found to differ --
-# the four EXTH records below that kindlegen writes and maic did not, the
-# 108/524 values that named maic instead of kindlegen's own producing
+# the four EXTH records below that kindlegen writes and MAiC did not, the
+# 108/524 values that named MAiC instead of kindlegen's own producing
 # software, the 503 record kindlegen never writes, the CMET build log, and
 # the offset-40 header word -- is gated by this same switch.  Every one of
 # them is provenance or a constant, never a fact about this book's own
@@ -1468,16 +1468,16 @@ EXTH_CREATOR_BUILD = 207
 _CLAIM_KINDLEGEN = False
 _KINDLEGEN_CREATOR = (200, 2, 9, 0)
 
-# EXTH 108 (contributor) and 524 (language) are fields maic already wrote
+# EXTH 108 (contributor) and 524 (language) are fields MAiC already wrote
 # honestly -- its own name, and the caller's bare language tag -- and the
 # reference simply spells them differently: kindlegen names itself as the
 # contributor and KCC always declares a full language-region tag rather
 # than a bare primary one.  Read directly out of
-# Aposimz-01.mobi.
+# H:/manga/APOSIMZ/Aposimz-01.mobi.
 _KINDLEGEN_CONTRIBUTOR = "KindleComicConverter-9.3.8"
 
-# Four EXTH records kindlegen writes that maic did not, transcribed
-# verbatim from Aposimz-01.mobi rather than derived --
+# Four EXTH records kindlegen writes that MAiC did not, transcribed
+# verbatim from H:/manga/APOSIMZ/Aposimz-01.mobi rather than derived --
 # none of them describes this book's own pages, so the reference's bytes
 # are this book's bytes too.  KindleUnpack's own EXTH table names the
 # first three (Font-Signature, Creator-Build-Tag, Container_Id); the
@@ -1525,7 +1525,7 @@ EXTH_HAS_FAKE_COVER = 203
 # formats the offset as a *zero-based* number into a URI whose numbers are
 # one-based everywhere else in the same file -- disagreeing with itself.
 # That is now settled by ground truth rather than by only one writer's word:
-# in ``Aposimz-01.mobi``, kindlegen's own KF8
+# in ``H:/manga/APOSIMZ/Aposimz-01/Aposimz-01.mobi``, kindlegen's own KF8
 # header carries 201 = 175, 202 = 177 and 129 =
 # ``b'kindle:embed:005H'``.  Base32 ``005H`` is ``5*32 + 17 = 177``, exactly
 # 202's value with no adjustment either way.  calibre's writer agrees --
@@ -1549,8 +1549,8 @@ def _exth_language_tag(language):
     only a bare primary tag it defaults to the same region
     :func:`_mobi_locale` already picks for the packed locale word at header
     offset 92 -- ``en`` becomes ``en-US``, exactly what kindlegen's own
-    EXTH 524 carries in ``Aposimz-01.mobi`` even though
-    maic's caller only ever supplies ``en``.  A tag that already names a
+    EXTH 524 carries in ``H:/manga/APOSIMZ/Aposimz-01.mobi`` even though
+    MAiC's caller only ever supplies ``en``.  A tag that already names a
     region is passed through unchanged, since there is nothing to default.
     """
     tag = str(language or "en").replace("_", "-")
@@ -1609,10 +1609,10 @@ def build_exth(*, title, authors, language, cde_type, resource_count,
     With ``_CLAIM_KINDLEGEN`` set (the default), 503 (updated title) is
     left out -- kindlegen never writes it, and the title still reaches the
     device through record 0's own full name -- 108 and 524 are spelled the
-    way kindlegen spells them rather than the way maic would honestly
-    describe itself, and four more records kindlegen carries and maic did
+    way kindlegen spells them rather than the way MAiC would honestly
+    describe itself, and four more records kindlegen carries and MAiC did
     not (300, 535, 542, 547) are copied in verbatim.  With the switch off,
-    this reverts to 503 present and 108/524 in maic's own words, which was
+    this reverts to 503 present and 108/524 in MAiC's own words, which was
     this function's entire behaviour before this block existed.
     """
     import struct
@@ -1641,7 +1641,7 @@ def build_exth(*, title, authors, language, cde_type, resource_count,
     if not _CLAIM_KINDLEGEN:
         # kindlegen never writes an updated-title record; the title reaches
         # the device only through record 0's own full name.  This is the
-        # honest behaviour maic had before the provenance claim existed,
+        # honest behaviour MAiC had before the provenance claim existed,
         # kept here for when the switch is off.
         records.append((EXTH_UPDATED_TITLE, str(title).encode("utf-8")))
     # Who made the book and what identifies it.  A KCC volume carries both;
@@ -1650,7 +1650,7 @@ def build_exth(*, title, authors, language, cde_type, resource_count,
     if contributor:
         # Under the provenance claim, 108 names kindlegen's own producing
         # software (KindleComicConverter, read out of the reference file)
-        # rather than maic's real name -- the same claim EXTH 204-207
+        # rather than MAiC's real name -- the same claim EXTH 204-207
         # already make, just in the text half of EXTH instead of the binary
         # half.
         label = _KINDLEGEN_CONTRIBUTOR if _CLAIM_KINDLEGEN else str(contributor)
@@ -1664,7 +1664,7 @@ def build_exth(*, title, authors, language, cde_type, resource_count,
             (EXTH_CREATOR_MAJOR, struct.pack(">I", major)),
             (EXTH_CREATOR_MINOR, struct.pack(">I", minor)),
             (EXTH_CREATOR_BUILD, struct.pack(">I", build)),
-            # Four more records kindlegen writes that maic did not, copied
+            # Four more records kindlegen writes that MAiC did not, copied
             # verbatim from the reference -- see the comments above
             # EXTH_FONT_SIGNATURE for what little is known about each.
             (EXTH_FONT_SIGNATURE, _EXTH_300_VALUE),
@@ -1711,7 +1711,7 @@ def build_exth(*, title, authors, language, cde_type, resource_count,
 # The MOBI8 (KF8) header length.  MOBI6 files use 232; KF8 files use 264,
 # confirmed by KindleUnpack's mobi8_header field table (lib/mobi_header.py),
 # which lists real fields through offset 0x108 (264) -- guide_index at 0x104
-# (260) is the last one maic's writer leaves unset but still has to fit
+# (260) is the last one MAiC's writer leaves unset but still has to fit
 # inside the declared header, and 264 clears it with 4 bytes to spare.
 MOBI_HEADER_LENGTH = 264
 
@@ -1720,7 +1720,7 @@ MOBI_HEADER_LENGTH = 264
 # skel_index as absent under when the declared header doesn't reach them.
 _NOT_PRESENT = 0xFFFFFFFF
 
-# Every field in the header that names a record maic does not write, and so
+# Every field in the header that names a record MAiC does not write, and so
 # has to say "absent" rather than "record 0".  Zero is not a safe default for
 # any of them: KindleUnpack reads each one and only skips it when it is
 # exactly 0xFFFFFFFF (``if ofst != 0xffffffff``), so a zero sends it back to
@@ -1735,7 +1735,7 @@ _NOT_PRESENT = 0xFFFFFFFF
 #   168      DRM offset
 #   224      SRCS record
 #   232-239  two unknown words kindlegen leaves as 0xFF
-#   260      guide index -- maic writes no guide
+#   260      guide index -- MAiC writes no guide
 #   264, 272 two more words calibre fills with 0xFF inside the 264-byte header
 #
 # Offset 40 (dictionary ORTH index in calibre's reading of it) and 256
@@ -1812,7 +1812,7 @@ def build_record0(*, title, authors, language, cde_type, resource_count,
 
     Offset 40 is marked absent along with 44 in every reader this project
     checked against -- but kindlegen's own KF8 half does not leave it
-    alone: ``Aposimz-01.mobi`` carries ``0x0000001C`` (28)
+    alone: ``H:/manga/APOSIMZ/Aposimz-01.mobi`` carries ``0x0000001C`` (28)
     there, which is that file's own frag_index, not a fixed constant.
     Neither libmobi nor KindleUnpack names this reuse, so there is no
     reasoning to offer for it beyond "kindlegen does this too" -- it is
@@ -1919,7 +1919,7 @@ def _frag_entry_index(skeletons):
     build_frag_index walks *skeletons* in this same order and emits one FRAG
     entry per chunk in each skeleton's own chunk order, so a chunk's place in
     that flat, zero-based list is the number of chunks every earlier skeleton
-    contributed.  maic only ever gives a skeleton one chunk today (one page,
+    contributed.  MAiC only ever gives a skeleton one chunk today (one page,
     one chunk), which is what lets this collapse to the skeleton's own index
     -- but it is counted here rather than assumed, so it stays right the day
     a skeleton carries more than one.
@@ -2024,7 +2024,7 @@ def build_ncx_index(toc_entries, skeletons):
     instead requires tag 6 split as ``INDX_TAG_NCX_POSFID`` /
     ``INDX_TAG_NCX_POSOFF`` -- a *pair*, exactly like SKEL's and FRAG's own
     tag 6 -- aborting the whole reconstruction with ``MOBI_XML_ERR`` if
-    either half is missing.  maic wrote only tag 1 through the file that
+    either half is missing.  MAiC wrote only tag 1 through the file that
     caught this (Task 16), which is why mobitool could open the book but not
     reconstruct it: every NCX entry looked complete to a MOBI6 reader and
     was silently unusable to a KF8 one.  Tag 1 is kept regardless -- kindlegen
@@ -2033,7 +2033,7 @@ def build_ncx_index(toc_entries, skeletons):
 
     ``pos_fid`` is the index of the chapter's starting section's first chunk
     in the FRAG index (see ``_frag_entry_index``); ``pos_off`` is always 0,
-    because maic writes exactly one chunk per page and a chapter always
+    because MAiC writes exactly one chunk per page and a chapter always
     starts at the top of its page, never partway through one.  Read out of
     ``mobi_get_offset_by_posoff`` (``src/parse_rawml.c``): a reader resolves
     a chapter by indexing ``frag.entries[pos_fid]``, parsing that entry's own
@@ -2143,11 +2143,11 @@ _FCIS_SUFFIX = (b"\x00\x00\x00\x00\x00\x00\x00\x28\x00\x00\x00\x00\x00\x00\x00"
 
 # CMET, kindlegen's own build log, 2260 bytes, sitting between FCIS and
 # BOUNDARY in the reference's MOBI6 half.  It records a build that did not
-# happen -- maic did not run kindlegen -- but the record itself is not
+# happen -- MAiC did not run kindlegen -- but the record itself is not
 # read by anything: libmobi and KindleUnpack both recognise the magic and
 # skip the body, and the log's contents (a Windows kindlegen 2.9 run
 # logging Aposimz-01's own title, author and page count) describe neither
-# this book nor any book maic will ever build.  Nothing about it can be
+# this book nor any book MAiC will ever build.  Nothing about it can be
 # more correct than "copy the reference exactly", so that is what this
 # does, base64-encoded only to keep 2260 bytes of mostly-text out of one
 # unreadable line.  Gated by _CLAIM_KINDLEGEN like the rest of that
@@ -2205,7 +2205,7 @@ CMET_RECORD = base64.b64decode(_CMET_B64)
 # kindlegen on this machine (2 to 40 pages, uniform and mixed page sizes,
 # flat and chaptered), four of them rebuilt from the same images a second
 # time, and the reference volume
-# Aposimz-01.mobi -- eighteen DATP records in
+# H:/manga/APOSIMZ/Aposimz-01/Aposimz-01.mobi -- eighteen DATP records in
 # all.  build_datp reproduces every one of them byte for byte apart from
 # the alignment padding, which kindlegen leaves uninitialised; see
 # tests/test_mobi_native.py and the DATP section of
@@ -2261,7 +2261,7 @@ def build_datp(insert_positions, *, include_origin=True):
     zero position precedes the real page positions, so an N-page comic is
     displayed as locations 2 through N+1.  Kindle hardware also accepts the
     table without that origin and then displays the useful range 1 through N;
-    maic's product writer uses that device-verified form.  Keeping the switch
+    MAiC's product writer uses that device-verified form.  Keeping the switch
     here preserves the kindlegen ground truth as a testable reference rather
     than rewriting the format history around the preferred UI.
 
@@ -2345,9 +2345,9 @@ def build_datp(insert_positions, *, include_origin=True):
 # into ``MAX_THUMB_DIMEN = (180, 240)``, and the reference this project has
 # already diffed against agrees rather than using some device-specific
 # figure of its own: kindlegen's own thumbnail in
-# ``Aposimz-01.mobi`` is a 169x240 JPEG -- the
+# ``H:/manga/APOSIMZ/Aposimz-01/Aposimz-01.mobi`` is a 169x240 JPEG -- the
 # height calibre's box allows, and the width a source cover near that
-# aspect produces when fit into it.  maic follows the same box.
+# aspect produces when fit into it.  MAiC follows the same box.
 _THUMBNAIL_BOX = (180, 240)
 
 
@@ -2768,7 +2768,7 @@ def _palmdb_name(title):
     the one that would not fit.
 
     (calibre sidesteps this by transliterating the title to ASCII first.
-    maic keeps the real characters: the field is bytes as far as Palm is
+    MAiC keeps the real characters: the field is bytes as far as Palm is
     concerned, this project's own reader decodes it as UTF-8, and a Japanese
     title reduced to underscores is less useful than a short true one.)
     """
@@ -2996,6 +2996,8 @@ def build_mobi_from_dir(
     # The existing W/B margins control is also KCC's page-background choice:
     # auto detects each source, while white/black force every page. The
     # background belongs in XHTML even when no pixel padding was requested.
+    from ._render_replacements import apply_render_replacements
+    page_groups = apply_render_replacements(source_dir, page_groups, "mobi", reading_direction, _log)
     _set_page_backgrounds(page_groups, borders_color, log_fn=_log)
 
     data = build_native_mobi_book(

@@ -253,14 +253,25 @@ def scan_source_entries(
 
     files.sort(key=lambda f: (_nat_parts(f.get("folder", "")), _nat_parts(f.get("name", ""))))
 
+    from ._native_source import normalize_rel, rel_variants
+
     sidecar_data = load_sidecar(source)
-    sidecar_nocrop = sidecar_data["no-crop"]
-    sidecar_custom = sidecar_data["custom-crop"]
-    sidecar_custom_split = sidecar_data.get("custom-split", {}) or {}
+    source_name = os.path.basename(source.rstrip("/\\"))
+
+    def rule_paths(rules):
+        return {
+            variant: rule
+            for rel, rule in (rules or {}).items()
+            for variant in rel_variants(rel, source_name)
+        }
+
+    sidecar_nocrop = {variant for rel in sidecar_data["no-crop"] for variant in rel_variants(rel, source_name)}
+    sidecar_custom = rule_paths(sidecar_data["custom-crop"])
+    sidecar_custom_split = rule_paths(sidecar_data.get("custom-split", {}))
     sidecar_excluded = sidecar_data["excluded"]
     sidecar_bookmarks = sidecar_data.get("bookmarks", [])
-    sidecar_extra_margin = sidecar_data.get("extra-margin", {}) or {}
-    sidecar_edit_ops = sidecar_data.get("edit-ops", {}) or {}
+    sidecar_extra_margin = rule_paths(sidecar_data.get("extra-margin", {}))
+    sidecar_edit_ops = rule_paths(sidecar_data.get("edit-ops", {}))
     sidecar_watermark_matches = sidecar_data.get("watermark-matches", []) or []
     sidecar_watermark_matches_saved = bool(sidecar_data.get("_watermark-matches-saved", False))
 
@@ -270,19 +281,20 @@ def scan_source_entries(
     remapped_edit_ops: dict[str, Any] = {}
     for item in files:
         rel = item.get("relPath", "")
+        key = normalize_rel(rel)
         name_lower = os.path.splitext(item["name"])[0].lower()
         if "_nocrop" in name_lower:
             item["no-crop"] = True
-        elif rel in sidecar_nocrop:
+        elif key in sidecar_nocrop:
             item["no-crop"] = True
-        if rel in sidecar_custom:
-            remapped_custom[rel] = sidecar_custom[rel]
-        if rel in sidecar_custom_split:
-            remapped_custom_split[rel] = sidecar_custom_split[rel]
-        if rel in sidecar_extra_margin:
-            remapped_extra_margin[rel] = sidecar_extra_margin[rel]
-        if rel in sidecar_edit_ops:
-            remapped_edit_ops[rel] = sidecar_edit_ops[rel]
+        if key in sidecar_custom:
+            remapped_custom[rel] = sidecar_custom[key]
+        if key in sidecar_custom_split:
+            remapped_custom_split[rel] = sidecar_custom_split[key]
+        if key in sidecar_extra_margin:
+            remapped_extra_margin[rel] = sidecar_extra_margin[key]
+        if key in sidecar_edit_ops:
+            remapped_edit_ops[rel] = sidecar_edit_ops[key]
 
     groups: dict[str, list[dict[str, Any]]] = {}
     for item in files:
@@ -1254,7 +1266,7 @@ def compute_crop_preview(
             inter_rows = []
             inter_cols = []
 
-    # The conversion pipeline crops with maic before KCC, but the preview keeps
+    # The conversion pipeline crops with MAiC before KCC, but the preview keeps
     # showing the original page and visualizes the resulting cut with the same
     # shaded overlay used for KCC. Translate the final processing-space crop
     # back into coordinates of the displayed preview variant.

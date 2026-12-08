@@ -177,7 +177,7 @@ def _install_kfxlib_calibre_shim() -> Callable[[], None]:
     """Install minimal ``calibre.utils.config_base`` shim for bundled kfxlib.
 
     Bundled ``kfxlib`` imports ``calibre.utils.config_base.tweaks`` while running
-    KPR conversion. maic may execute this path under system Python where calibre
+    KPR conversion. MAiC may execute this path under system Python where calibre
     package is not importable. We provide a tiny runtime shim and restore
     ``sys.modules`` afterwards.
     """
@@ -230,7 +230,7 @@ def _run_native_epub_to_kfx(
     log_fn: Any = None,
     status_fn: Callable[[str, int | None], None] | None = None,
 ) -> tuple[int, str]:
-    """EPUB -> KFX with maic's own generator, without Kindle Previewer.
+    """EPUB -> KFX with MAiC's own generator, without Kindle Previewer.
 
     KCC has already produced the page images; this replaces only the KPR stage,
     so the conversion no longer depends on Kindle Previewer being installed.
@@ -312,7 +312,7 @@ def _is_native_kfx_mobi_format(requested: str) -> bool:
 
 
 def _is_native_format(requested: str) -> bool:
-    """Whether this format is built by maic rather than by KCC.
+    """Whether this format is built by MAiC rather than by KCC.
 
     The native formats share a pipeline and write their own containers, so they
     are the ones that still work when modules/ is empty.  "KFX maic" needs the
@@ -388,7 +388,7 @@ def _run_native_dir_to_kfx(
 ) -> tuple[int, str]:
     """Build KFX from a supported image folder without KCC or Kindle Previewer.
 
-    maic processes pages and constructs KFX fragments itself. Final Ion/YJ
+    MAiC processes pages and constructs KFX fragments itself. Final Ion/YJ
     container serialization uses the separately supplied kfxlib module.
     """
     def _log(msg: str) -> None:
@@ -848,7 +848,7 @@ def _run_native_dir_to_epub(
             scan_cleanup=bool(payload.get("scan_cleanup", False)) and not no_processing,
             # Unlike the other two containers, nothing here draws the pair: the
             # spine names the side of the fold each page falls on and the
-            # reader puts them side by side.  maic still decides which pages
+            # reader puts them side by side.  MAiC still decides which pages
             # pair, which is what the option is.
             facing_pages=bool(payload.get("facing_pages", True)) and not no_processing,
             # Reaches a Kindle too: Send-to-Kindle turns the EPUB into KFX, and
@@ -2015,12 +2015,13 @@ def create_convert_blueprint(
 
                     per_source = payload.get("per_source_crop", {})
                     src_crop = per_source.get(source, {})
+                    _sidecar_data = load_sidecar_for_source(source)
                     nocrop_files: set[str] = set()
-                    for name in src_crop.get("no-crop", []):
+                    for name in src_crop.get("no-crop", _sidecar_data.get("no-crop", ())):
                         if name:
                             nocrop_files.add(name)
                             nocrop_files.add(name.lower())
-                    custom_crops = src_crop.get("custom-crop", {})
+                    custom_crops = src_crop.get("custom-crop", _sidecar_data.get("custom-crop", {}))
                     custom_splits = src_crop.get("custom-split", {})
                     # The KCC pipeline still ignores these; the native one
                     # applies them, so keep a copy before they are dropped.
@@ -2042,10 +2043,8 @@ def create_convert_blueprint(
                             "  [WARN] Exclude pages: 0 matched for this source "
                             f"({len(all_excluded)} requested)"
                         )
-                    # Load edit-ops and extra-margin from sidecar
-                    _sidecar_data = load_sidecar_for_source(source)
                     _edit_ops = _sidecar_data.get("edit-ops", {}) or {}
-                    _extra_margin = _sidecar_data.get("extra-margin", {}) or {}
+                    _extra_margin = src_crop.get("extra-margin", _sidecar_data.get("extra-margin", {})) or {}
                     _watermark_matches = (
                         list(_sidecar_data.get("watermark-matches", []) or [])
                         if _sidecar_data.get("_watermark-matches-saved")
@@ -2667,7 +2666,7 @@ def create_convert_blueprint(
                                     convert_log(f"  [KFX] Converting: {os.path.basename(epub_path)}")
                                     convert_log(
                                         "  [KFX] Backend: "
-                                        + ("maic native (no Kindle Previewer)" if kfx_native
+                                        + ("MAiC native (no Kindle Previewer)" if kfx_native
                                            else "KPR CLI + kfxlib"
                                                 + (" (+sdr multi-container)" if kfx_multi_container else ""))
                                     )

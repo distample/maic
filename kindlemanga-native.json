@@ -1,0 +1,20 @@
+{
+  "profile": "KPW12",
+  "manga_mode": true,
+  "force_color": true,
+  "maic_crop": true,
+  "maic_margin_pct": 0.8,
+  "maic_page_numbers": true,
+  "maic_watermarks": false,
+  "manga_upscale": "exact",
+  "scan_cleanup": true,
+  "facing_pages": true,
+  "spread_preview_mode": "auto",
+  "jpeg_quality": 80,
+  "force_png": false,
+  "borders_color": "none",
+  "kfx_no_padding": false,
+  "kindle_doc_type": "pdoc",
+  "no_rotate": false,
+  "no_processing": false
+}

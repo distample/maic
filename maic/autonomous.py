@@ -1539,6 +1539,90 @@ def _erase_sheet_edge_lines(image: Image.Image) -> tuple[Image.Image, bool]:
     return painted if image.mode == "RGB" else painted.convert(image.mode), True
 
 
+def _erase_pale_scan_specks(image: Image.Image):
+    """Remove tiny neutral-gray marks isolated on white paper outside a frame.
+
+    Require a broad, strongly inked frame and a white collar around the
+    fragment. Corner locality, contrast and size rule out crop anchors like
+    captions, outlines, gradients and dark artwork. Never edit the source.
+    """
+    from . import models
+
+    models._ensure_imports()
+    np, cv = models.np, models.cv2
+    w, h = image.size
+    scale = min(w, h)
+    if scale < 400:
+        return image, frozenset()
+
+    rgb = None
+    gray = np.asarray(image.convert("L"))
+    limit = max(20, round(scale * 0.12))
+    length = max(8, round(scale * 0.029))
+    max_area = max(24, round(scale * scale * 0.00012))
+    collar = max(3, round(scale * 0.004))
+    gap = max(6, round(scale * 0.006))
+    lookahead = max(8, round(scale * 0.014))
+    result = None
+    changed = set()
+
+    def orientations(a):
+        return {"top": a, "bottom": a[::-1], "left": np.swapaxes(a, 0, 1),
+                "right": np.swapaxes(a, 0, 1)[::-1]}
+
+    views = None
+    for side, full in orientations(gray).items():
+        strip = full[:limit + lookahead]
+        ink = strip <= 96
+        lead = np.flatnonzero(np.sum(ink, axis=1) >= max(12, round(full.shape[1] * 0.025)))
+        if not lead.size:
+            continue
+        fence = int(lead[0])
+        if fence < collar * 2 + gap or fence >= limit:
+            continue
+        if np.count_nonzero(np.any(ink[fence:fence + lookahead], axis=0)) < full.shape[1] * 0.66:
+            continue
+        field = strip[:fence - gap]
+        if float(np.mean(field >= 246)) < 0.991:
+            continue
+        marks = (field < 245).astype(np.uint8)
+        joined = cv.dilate(marks, np.ones((3, 3), dtype=np.uint8))
+        count, labels, stats, _ = cv.connectedComponentsWithStats(joined, connectivity=8)
+        # A cluster of lettering or a textured area is not isolated dust.
+        if not 1 < count <= 4:
+            continue
+        for label, (x, y, ww, hh, _) in enumerate(stats[1:], 1):
+            x, y, ww, hh = map(int, (x, y, ww, hh))
+            if max(ww, hh) > length or x < collar or y < collar:
+                continue
+            if x + ww + collar > field.shape[1] or y + hh + collar > field.shape[0]:
+                continue
+            center = x + ww / 2
+            if min(center, field.shape[1] - center) > field.shape[1] * 0.20:
+                continue
+            local_labels = labels[y - collar:y + hh + collar, x - collar:x + ww + collar]
+            if views is None:
+                rgb = np.asarray(image.convert("RGB"))
+                views = orientations(rgb)
+            roi = views[side][y - collar:y + hh + collar, x - collar:x + ww + collar]
+            component = local_labels == label
+            paper = roi[~component]
+            levels = roi[component]
+            marked = levels[np.min(levels, axis=1) < 245]
+            if (not len(marked) or len(marked) > max_area or marked.min() < 170
+                    or np.max(np.ptp(marked, axis=1)) > 5
+                    or not len(paper) or float(np.mean(np.min(paper, axis=1) >= 246)) < 0.98):
+                continue
+            if result is None:
+                result = rgb.copy()
+            output = orientations(result)[side][y - collar:y + hh + collar, x - collar:x + ww + collar]
+            output[component] = np.median(paper, axis=0).astype(np.uint8)
+            changed.add(side)
+    if result is None:
+        return image, frozenset()
+    return Image.fromarray(result), frozenset(changed)
+
+
 def _crop_foreground_mask(image: Image.Image, ignore_mask=None):
     """Classify content against a uniform RGB border, with black/white fallback."""
     from . import models
@@ -2647,10 +2731,10 @@ def apply_maic_crop(
     artifact_profiles: list[dict[str, Any]] | None = None,
     artifact_ignore_mask=None,
 ) -> tuple[Image.Image, dict[str, int], bool]:
-    """Apply the conservative maic margin crop used by conversion and preview.
+    """Apply the conservative MAiC margin crop used by conversion and preview.
 
     The retained margin is 0.6% of the original shorter side by default, as in
-    maic Mini. Ambiguous edges are kept, and a side cropped in one pass is
+    MAiC Mini. Ambiguous edges are kept, and a side cropped in one pass is
     locked so subsequent discovery passes cannot consume the retained margin,
     as is an edge carrying a caption panel.
     Verified top/bottom gradient fields are reduced to their first content.
@@ -2668,6 +2752,8 @@ def apply_maic_crop(
     # left in, it joins whatever reaches that edge into one component that
     # spans the page and holds every margin.
     working, erased = _erase_sheet_edge_lines(working)
+    working, speck_edges = _erase_pale_scan_specks(working)
+    erased = erased or bool(speck_edges)
 
     if artifact_ignore_mask is None and artifact_profiles:
         artifact_ignore_mask, _artifact_matches = _peripheral_artifact_ignore_mask(
@@ -2716,11 +2802,15 @@ def apply_maic_crop(
                 preserved_margin,
                 ignore_mask=working_ignore,
             ) <= 0.003:
+                # Keep the requested percentage of the final height at a newly
+                # unblocked horizontal edge. The legacy short-axis margin
+                # for ordinary pages and the other edges stays unchanged.
+                edge_margin_y = max(preserved_margin, math.ceil(height * margin_percent / 100) + (margin_percent > 0))
                 proposed = (
                     max(0, adjusted.left - preserved_margin),
-                    max(0, adjusted.top - preserved_margin),
+                    max(0, adjusted.top - (edge_margin_y if "top" in speck_edges else preserved_margin)),
                     min(width - 1, adjusted.right + preserved_margin),
-                    min(height - 1, adjusted.bottom + preserved_margin),
+                    min(height - 1, adjusted.bottom + (edge_margin_y if "bottom" in speck_edges else preserved_margin)),
                 )
                 if proposed != (0, 0, width - 1, height - 1):
                     regular_box = proposed

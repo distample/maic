@@ -41,7 +41,7 @@ def render_final_preview(image_bytes, options):
             rotate_spreads=not as_bool(options.get("no_rotate", False)),
             spread_preview_mode=max(0, min(2, as_int(options.get("spread_preview_mode"), 1))),
             borders_color=color, upscale=True, quality=90,
-            grayscale=processing and not as_bool(options.get("force_color", False)),
+            grayscale=processing and not cover and not as_bool(options.get("force_color", False)),
             crop=processing and not cover and as_bool(options.get("maic_crop", False)),
             margin_pct=max(0, min(10, as_float(options.get("maic_margin_pct"), 0.6))),
             custom_crop=options.get("custom_crop") if processing else None,

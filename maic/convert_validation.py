@@ -77,6 +77,19 @@ def validate_convert_start_payload(data: dict[str, Any]):
             for key in ("top", "bottom", "left", "right", "width", "height"):
                 if key in bounds and not isinstance(bounds[key], (int, float)):
                     return False, f"custom-crop[{rel_path}].{key} must be numeric"
+        extra_margin = crop_data.get("extra-margin", {})
+        if not isinstance(extra_margin, dict):
+            return False, f"per_source_crop[{src}].extra-margin must be an object"
+        for rel_path, margins in extra_margin.items():
+            if not isinstance(rel_path, str) or not rel_path.strip() or not isinstance(margins, dict):
+                return False, "extra-margin must map non-empty paths to objects"
+            for side in ("top", "bottom", "left", "right"):
+                if side in margins:
+                    error = _validate_int_option(margins, side, min_value=0, max_value=None)
+                    if error:
+                        return False, f"extra-margin[{rel_path}]: {error}"
+            if "color" in margins and not isinstance(margins["color"], str):
+                return False, f"extra-margin[{rel_path}].color must be a string"
         custom_split = crop_data.get("custom-split", {})
         if not isinstance(custom_split, dict):
             return False, f"per_source_crop[{src}].custom-split must be an object"

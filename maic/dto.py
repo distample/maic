@@ -104,6 +104,7 @@ ConvertPerSource = TypedDict(
         "no-crop": list[str],
         "custom-crop": dict[str, ConvertCrop],
         "custom-split": dict[str, ConvertSplit],
+        "extra-margin": dict[str, dict[str, int | str]],
     },
     total=False,
 )

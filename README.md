@@ -1,5 +1,7 @@
 # maic
 
+See [the changelog](CHANGELOG.md) for the release notes and [the CLI guide](CLI.md) for scriptable native conversion.
+
 maic is a local Python application for cleaning manga scans and converting
 collections of page images into ebooks. Its interface opens in a browser and
 runs on your computer at `http://127.0.0.1:5847` by default.

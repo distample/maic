@@ -1,6 +1,6 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
-maic - Desktop Edition
+Manga AI Cleaner - Desktop Edition
 Launch via start.bat/start.sh (recommended) or python run.py.
 """
 
@@ -22,6 +22,9 @@ def ensure_dependencies() -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in {"convert", "profiles"}:
+        from maic.cli import main as cli_main
+        sys.exit(cli_main())
     try:
         ensure_dependencies()
     except RuntimeError as exc:

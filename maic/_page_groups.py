@@ -2,7 +2,7 @@
 
 This is the half of the native pipeline that no container knows about.  It
 walks the source with :mod:`maic._native_source`, applies every page transform
-maic offers -- crop, hand split, edit ops, extra margins, page-number cleanup,
+MAiC offers -- crop, hand split, edit ops, extra margins, page-number cleanup,
 device sizing, upscaling -- encodes the result, and pairs facing pages into
 sections.
 
@@ -335,6 +335,8 @@ def _pages_from_file(
     with Image.open(io.BytesIO(data)) as opened:
         image = opened.convert("RGB")
 
+    from ._frame_center import plan_corner_frame, render_corner_frame
+
     touched = False
     background_hint = None
     background_source = None
@@ -390,6 +392,12 @@ def _pages_from_file(
                 size = image.size
                 touched = True
 
+    corner_frame = None
+    if (crop and rescale and plan == "single" and not no_padding and not stretch
+            and not (custom_crop or custom_split or extra_margin or edit_ops)
+            and str(borders_color or "none").strip().lower() not in {"white", "black"}
+            and (upscale or image.width >= canvas[0] or image.height >= canvas[1])):
+        corner_frame = plan_corner_frame(image, canvas, margin_pct)
     if custom_crop:
         # The user's own crop box, in the coordinates of the untouched image --
         # which is why these pages are kept out of the automatic crop.  The
@@ -410,7 +418,7 @@ def _pages_from_file(
             touched = True
             if canvas and split_spreads:
                 plan = spread_plan(size, canvas, rotate_spreads)
-    elif crop:
+    elif crop and corner_frame is None:
         from .autonomous import apply_maic_crop
 
         try:
@@ -456,7 +464,7 @@ def _pages_from_file(
     model_padding_fill = None
     model_changed_image = False
     automatic_padding = str(borders_color or "none").strip().lower() not in {"white", "black"}
-    if (rescale and not no_padding and not stretch and plan == "single" and not custom_split
+    if (corner_frame is None and rescale and not no_padding and not stretch and plan == "single" and not custom_split
             and automatic_padding and (cleanup_kind or restore_kind)):
         analysis = image.convert("L") if grayscale else image
         model_padding_fill = uniform_padding_color(
@@ -507,7 +515,9 @@ def _pages_from_file(
 
     padding_locked = model_changed_image and model_padding_fill is not None
     fill = "white"
-    if rescale and not no_padding:
+    if corner_frame is not None:
+        fill = "black"
+    elif rescale and not no_padding:
         fill = model_padding_fill if padding_locked else detect_fill(image, borders_color)
     if padding_locked:
         _log("PADDING: %s retains %s margins from the pre-model page" % (rel, fill))
@@ -605,6 +615,13 @@ def _pages_from_file(
     if rescale:
         sized = []
         for index, part in enumerate(parts):
+            if corner_frame is not None and plan == "single":
+                fitted = render_corner_frame(part, canvas, corner_frame, _resize_method(part, canvas))
+                _log("PADDING: %s centered the outer frames without extending corner tone" % rel)
+                if build_previews:
+                    unpadded[index] = _thumbnail_from_image(part)
+                sized.append(fitted)
+                continue
             fitted = resize_to_device(
                 part, canvas,
                 spread_half=(plan == "split"),
@@ -962,7 +979,7 @@ def page_groups_from_dir(
             # source cover cannot become the viewport for every content page.
             cover_pages = _pages_from_file(
                 scan["cover"]["path"], scan["cover"]["rel"],
-                **dict(options, split_spreads=False, no_padding=True,
+                **dict(options, split_spreads=False, no_padding=True, grayscale=False,
                        resize=(resize if resize_cover else False),
                        crop=False, cleanup=None, artifact_cleanup=None, restore=None))
             if mozjpeg:
@@ -1019,7 +1036,7 @@ def page_groups_from_dir(
                 overrides["extra_margin"] = margins_norm[rel_key]
                 margined += 1
             if watermark_match_norm is not None and rel_key not in watermark_match_norm:
-                # A saved watermark list is authoritative. Ordinary maic margin
+                # A saved watermark list is authoritative. Ordinary MAiC margin
                 # cropping still applies to pages removed from that list.
                 overrides["artifact_cleanup"] = None
                 overrides["artifact_profiles"] = None
