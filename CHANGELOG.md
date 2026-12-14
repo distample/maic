@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Recognize easily confused three-digit folios on clean outer margins below a panel rule, including the outside corners of spreads. Confirm them at multiple scales and restrict cleanup to their original box.
+
 ## 0.1.1 (2026-12-08)
 
 ### Highlights

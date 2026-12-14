@@ -938,6 +938,7 @@ def _recognize_local_digit_group(
     user_model: dict[str, Any] | None = None,
     *,
     allow_isolated_twin: bool = False,
+    strict_footer_triplet: bool = False,
 ) -> tuple[str, float]:
     """Recognize a small candidate as digits using synthetic local templates."""
     from . import models
@@ -965,7 +966,9 @@ def _recognize_local_digit_group(
     # run of glyphs is a caption fragment, not a folio.
     if not 1 <= len(glyphs) <= 4:
         return "", 0.0
-    if allow_isolated_twin:
+    if strict_footer_triplet and len(glyphs) != 3:
+        return "", 0.0
+    if allow_isolated_twin or strict_footer_triplet:
         # An isolated, typeset run is a stronger cue than a single ambiguous
         # shape. The fallback is deliberately unavailable to a lone mark.
         if not 2 <= len(glyphs) <= 3:
@@ -1051,7 +1054,22 @@ def _recognize_local_digit_group(
         ambiguous = not learned_match and not twin_letter and digit_letter_gap < 0.025
         if best_digit < (0.70 if learned_match else 0.76):
             return "", max(0.0, best_digit)
-        if ambiguous:
+        if strict_footer_triplet:
+            # Even in a clean footer, do not accept arbitrary characters:
+            # every glyph must strongly prefer one digit, and only its
+            # defined letter twins may look nearly as good.
+            if best_digit_index < 0:
+                template_digit = learned_digit
+            other_digits = digit_mask & (label_array != template_digit)
+            next_digit = float(models.np.max(models.np.where(other_digits, similarities, -2.0)))
+            if (best_digit < 0.92 or best_digit - next_digit < 0.035
+                    or (digit_letter_gap < 0.025 and (
+                        digit_letter_gap < -0.025
+                        or str(label_array[best_other_index]) not in
+                        _DIGIT_LETTER_TWINS.get(template_digit, frozenset())
+                    ))):
+                return "", max(0.0, best_digit)
+        elif ambiguous:
             # Only one known twin may borrow confidence from the rest of the
             # run. Do not relax the stroke classifier or arbitrary letters.
             if (
@@ -1118,6 +1136,97 @@ def _recognize_scaled_isolated_folio(
     if not number or alternate[1][0] != number or (valid_primary and number not in valid_primary):
         return "", 0.0
     return number, min(score for _, score in alternate)
+
+
+def _is_ruled_outer_footer(
+    image: Image.Image, box: list[int], gray: Any = None,
+) -> bool:
+    """Verify three-digit retry geometry on the outside of either page."""
+    from . import models
+
+    w, h = image.size
+    x1, y1, x2, y2 = box
+    gh = y2 - y1
+    page_w = w / 2 if w > h else w
+    edge = min((x1 + x2) / 2, w - (x1 + x2) / 2) / page_w
+    if not (0.055 <= edge <= 0.22 and 0.91 * h <= y1 < y2 <= 0.998 * h
+            and 0.008 * h <= gh <= 0.025 * h and 1.15 * gh <= x2-x1 <= 3.2 * gh):
+        return False
+    if gray is None:
+        gray = models.np.asarray(image.convert("L"))
+    # A true panel rule just above the group gives an independent cue. It
+    # must span almost the full mark, with clean paper separating the two.
+    roof = gray[max(0, y1-max(10, gh)):y1-3, x1:x2]
+    gap = gray[y1-3:y1, x1:x2]
+    if len(roof) < 2 or not gap.size or float(models.np.mean(gap < 200)) > 0.06:
+        return False
+    solid = models.np.mean(roof < 160, axis=1) >= 0.78
+    if not bool(models.np.any(solid[:-1] & solid[1:])):
+        return False
+    return (
+        _is_quiet_margin_box(image, box, gray=gray)
+        and _is_sparse_outer_margin_band(image, box, gray=gray, fill="white")
+        and _has_clear_bottom_margin_below(image, box, gray=gray, fill="white")
+    )
+
+
+def _include_detached_footer_mark(box: list[int], gray: Any) -> list[int]:
+    """Include a small detached baseline dot/comma in the cleanup box only."""
+    from . import models
+
+    x, y, X, Y = box
+    gh = Y-y
+    left, top = max(x, X-max(2, gh//7)), Y-max(3, gh//4)
+    right = min(gray.shape[1], X+max(3, gh//3))
+    bottom = min(gray.shape[0], Y+max(3, gh//4))
+    region = gray[top:bottom, left:right]
+    if min(region.shape) < 3:
+        return box
+    count, _, stats, _ = models.cv2.connectedComponentsWithStats(
+        (region < 225).astype(models.np.uint8), 8
+    )
+    marks = [row for row in stats[1:count]
+             if not ((row[0] == 0 or row[1] == 0) and left+row[0]+row[2] <= X)]
+    if len(marks) != 1:
+        return box
+    dx, dy, w, h, area = (int(value) for value in marks[0])
+    if not (dx > 0 and dy > 0 and dx+w < region.shape[1] and dy+h < region.shape[0]
+            and 2 <= area <= max(7, round(gh*gh*0.055))
+            and w <= max(3, round(gh*0.24)) and h <= max(4, round(gh*0.36))
+            and top+dy >= Y-max(2, gh//5)):
+        return box
+    return [x, y, max(X, left+dx+w+1), max(Y, top+dy+h+1)]
+
+
+def _read_ruled_footer_triplet(
+    image: Image.Image, box: list[int], user_model: dict[str, Any] | None,
+) -> tuple[str, float]:
+    """Independently verify one three-digit printed folio at local scales."""
+    candidate_mask = _local_ocr_mask(image, box)
+    if (candidate_mask is None or _mark_runs_off_the_sheet(image, box, candidate_mask)
+            or len(_split_local_ocr_glyphs(candidate_mask)) != 3):
+        return "", 0.0
+    x1, y1, x2, y2 = box
+    pad = 4
+    crop = image.convert("L").crop((x1-pad, y1-pad, x2+pad, y2+pad))
+    accepted: dict[str, list[float]] = {}
+    for scale in (1.0, 0.85, 1.15, 0.80):
+        sample = crop.resize(
+            (round(crop.width * scale), round(crop.height * scale)), Image.Resampling.LANCZOS
+        )
+        border = round(pad * scale)
+        rect = [border, border, sample.width-border, sample.height-border]
+        text, confidence = _recognize_local_digit_group(
+            sample, rect, user_model, strict_footer_triplet=True
+        )
+        if len(text) == 3 and text.isascii() and text.isdecimal() and not text.startswith("0"):
+            accepted.setdefault(text, []).append(confidence)
+            if len(accepted) > 1:
+                return "", 0.0
+    if not accepted:
+        return "", 0.0
+    text, scores = next(iter(accepted.items()))
+    return (text, min(scores)) if len(scores) >= 2 else ("", 0.0)
 
 
 def _spread_partner_folio(
@@ -1227,6 +1336,7 @@ def detect_page_numbers_locally(
     exact_boxes = [candidate["box"] for candidate in candidates if candidate["id"] in exact_ids]
     decisions = []
     confirmed = []
+    footer_gray = None
     for candidate in candidates:
         exact = exact_ids.get(candidate["id"])
         recognized, confidence = (
@@ -1235,6 +1345,8 @@ def detect_page_numbers_locally(
             else _recognize_local_digit_group(image, candidate["box"], user_model)
         )
         isolated_footer = False
+        ruled_footer = False
+        initial_confidence = confidence
         if not recognized and exact is None and _is_isolated_printed_folio(image, candidate["box"]):
             recognized, confidence = _recognize_local_digit_group(
                 image, candidate["box"], user_model, allow_isolated_twin=True
@@ -1244,6 +1356,16 @@ def detect_page_numbers_locally(
                     image, candidate["box"], user_model
                 )
             isolated_footer = bool(recognized)
+        if not recognized and exact is None and max(initial_confidence, confidence) >= 0.86:
+            if footer_gray is None:
+                from . import models
+                footer_gray = models.np.asarray(image.convert("L"))
+            if _is_ruled_outer_footer(image, candidate["box"], footer_gray):
+                recognized, confidence = _read_ruled_footer_triplet(image, candidate["box"], user_model)
+                ruled_footer = isolated_footer = bool(recognized)
+                if ruled_footer:
+                    candidate = dict(candidate)
+                    candidate["box"] = _include_detached_footer_mark(candidate["box"], footer_gray)
         vetoed = any(
             _boxes_overlap_ratio(candidate["box"], box) >= 0.35
             for box in negative_boxes
@@ -1279,6 +1401,7 @@ def detect_page_numbers_locally(
             "duplicateOfTaughtBox": duplicate,
             "offLearnedProfile": off_profile,
             "isolatedFooter": isolated_footer,
+            "ruledFooterTriplet": ruled_footer,
         }
         decisions.append(decision)
         if is_number:
