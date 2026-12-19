@@ -613,6 +613,21 @@ def _split_local_ocr_glyphs(mask) -> list[Any]:
             merged.append([start, end])
     if not 1 <= len(merged) <= 6:
         return []
+    # Slanted digits can touch in the column projection even when their
+    # ink is disconnected. Split only a wide run in an aligned triplet.
+    if len(merged) == 2 and max(end - start for start, end in merged) > glyph_height:
+        count, labels, stats, _ = models.cv2.connectedComponentsWithStats(
+            (mask > 0).astype(models.np.uint8)
+        )
+        if count == 4:
+            parts = sorted(enumerate(stats[1:], 1), key=lambda item: item[1][0])
+            if (all(.7 * glyph_height <= h and .25 * h <= w <= h
+                    for _, (x, y, w, h, area) in parts)
+                    and models.np.ptp(stats[1:, 1] + stats[1:, 3]) <= 2
+                    and all(-1 <= b[0] - a[0] - a[2] <= 3
+                            for (_, a), (_, b) in zip(parts, parts[1:]))):
+                return [(labels[:, x:x+w] == label).astype(models.np.uint8) * 255
+                        for label, (x, y, w, h, area) in parts]
     return [mask[:, start:end] for start, end in merged]
 
 
@@ -909,29 +924,6 @@ def _strip_folio_brackets(glyphs: list[Any], templates: Any, bracket_mask: Any) 
     return glyphs[1 if leading else 0 : len(glyphs) - (1 if trailing else 0)]
 
 
-def _is_isolated_printed_folio(image: Image.Image, box: list[int]) -> bool:
-    """Use a strict geometric gate before disambiguating digit/letter twins."""
-    from . import models
-
-    width, height = image.size
-    x1, y1, x2, y2 = box
-    center = (x1 + x2) / (2 * width)
-    if width >= height or not (0.91 <= y1 / height and y2 / height <= 0.998):
-        return False
-    if not (0.055 <= center <= 0.22 or 0.78 <= center <= 0.945):
-        return False
-    gray = models.np.asarray(image.convert("L"))
-    band = max(2, (y2 - y1) // 2)
-    lower = gray[y2:min(height, y2 + band), max(0, x1 - band):min(width, x2 + band)]
-    if not lower.size or float(models.np.mean(lower < 225)) > 0.03:
-        return False
-    return (
-        _is_quiet_margin_box(image, box, gray=gray)
-        and _is_sparse_outer_margin_band(image, box, gray=gray, fill="white")
-        and _has_clear_bottom_margin_below(image, box, gray=gray, fill="white")
-    )
-
-
 def _recognize_local_digit_group(
     image: Image.Image,
     box: list[int],
@@ -1091,6 +1083,159 @@ def _recognize_local_digit_group(
     return "".join(recognized), confidence
 
 
+def _spread_partner_folio(
+    selected: list[tuple[dict[str, Any], dict[str, Any]]],
+    confirmed: list[tuple[dict[str, Any], dict[str, Any]]],
+    size: tuple[int, int],
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """The best folio of a spread's other half, when it prints like the first.
+
+    The two pages of a spread are numbered in one type at nearby baselines.
+    Scan alignment can shift one page vertically by a glyph's height; a much
+    larger shift or a different glyph size is not a matching folio.
+    ``confirmed`` is sorted by confidence, so the first match in the other
+    half is that half's best.
+    """
+    width, height = size
+    if width <= height or not selected:
+        return None
+    box = selected[0][0]["box"]
+    box_height = max(1, box[3] - box[1])
+
+    def half(candidate_box: list[int]) -> bool:
+        return (candidate_box[0] + candidate_box[2]) < width
+
+    for candidate, decision in confirmed[1:]:
+        other = candidate["box"]
+        if half(other) == half(box):
+            continue
+        other_height = max(1, other[3] - other[1])
+        if abs(other_height - box_height) > max(3, 0.35 * max(box_height, other_height)):
+            continue
+        # The Berserk 84/85 spread has equally sized 31 px folios offset by
+        # 23 px. Half a glyph's height discarded one valid reading. Use the
+        # shorter height so the tolerance is independent of confidence order
+        # without letting a taller candidate inflate it.
+        if abs(other[3] - box[3]) > max(3, min(box_height, other_height)):
+            continue
+        return candidate, decision
+    return None
+
+
+def _include_detached_footer_mark(box: list[int], gray: Any) -> list[int]:
+    """Include a small detached baseline dot/comma in the cleanup box only."""
+    from . import models
+
+    x, y, X, Y = box
+    gh = Y-y
+    left, top = max(x, X-max(2, gh//7)), Y-max(3, gh//4)
+    right = min(gray.shape[1], X+max(3, gh//3))
+    bottom = min(gray.shape[0], Y+max(3, gh//4))
+    region = gray[top:bottom, left:right]
+    if min(region.shape) < 3:
+        return box
+    count, _, stats, _ = models.cv2.connectedComponentsWithStats(
+        (region < 225).astype(models.np.uint8), 8
+    )
+    marks = [row for row in stats[1:count]
+             if not ((row[0] == 0 or row[1] == 0) and left+row[0]+row[2] <= X)]
+    if len(marks) != 1:
+        return box
+    dx, dy, w, h, area = (int(value) for value in marks[0])
+    if not (dx > 0 and dy > 0 and dx+w < region.shape[1] and dy+h < region.shape[0]
+            and 2 <= area <= max(7, round(gh*gh*0.055))
+            and w <= max(3, round(gh*0.24)) and h <= max(4, round(gh*0.36))
+            and top+dy >= Y-max(2, gh//5)):
+        return box
+    return [x, y, max(X, left+dx+w+1), max(Y, top+dy+h+1)]
+
+
+def _is_isolated_printed_folio(image: Image.Image, box: list[int]) -> bool:
+    """Use a strict geometric gate before disambiguating digit/letter twins."""
+    from . import models
+
+    width, height = image.size
+    x1, y1, x2, y2 = box
+    center = (x1 + x2) / (2 * width)
+    if width >= height or not (0.91 <= y1 / height and y2 / height <= 0.998):
+        return False
+    if not (0.055 <= center <= 0.22 or 0.78 <= center <= 0.945):
+        return False
+    gray = models.np.asarray(image.convert("L"))
+    band = max(2, (y2 - y1) // 2)
+    lower = gray[y2:min(height, y2 + band), max(0, x1 - band):min(width, x2 + band)]
+    if not lower.size or float(models.np.mean(lower < 225)) > 0.03:
+        return False
+    return (
+        _is_quiet_margin_box(image, box, gray=gray)
+        and _is_sparse_outer_margin_band(image, box, gray=gray, fill="white")
+        and _has_clear_bottom_margin_below(image, box, gray=gray, fill="white")
+    )
+
+
+def _is_ruled_outer_footer(
+    image: Image.Image, box: list[int], gray: Any = None,
+) -> bool:
+    """Verify three-digit retry geometry on the outside of either page."""
+    from . import models
+
+    w, h = image.size
+    x1, y1, x2, y2 = box
+    gh = y2 - y1
+    page_w = w / 2 if w > h else w
+    edge = min((x1 + x2) / 2, w - (x1 + x2) / 2) / page_w
+    if not (0.055 <= edge <= 0.22 and 0.91 * h <= y1 < y2 <= 0.998 * h
+            and 0.008 * h <= gh <= 0.025 * h and 1.15 * gh <= x2-x1 <= 3.2 * gh):
+        return False
+    if gray is None:
+        gray = models.np.asarray(image.convert("L"))
+    # A true panel rule just above the group gives an independent cue. It
+    # must span almost the full mark, with clean paper separating the two.
+    roof = gray[max(0, y1-max(10, gh)):y1-3, x1:x2]
+    gap = gray[y1-3:y1, x1:x2]
+    if len(roof) < 2 or not gap.size or float(models.np.mean(gap < 200)) > 0.06:
+        return False
+    solid = models.np.mean(roof < 160, axis=1) >= 0.78
+    if not bool(models.np.any(solid[:-1] & solid[1:])):
+        return False
+    return (
+        _is_quiet_margin_box(image, box, gray=gray)
+        and _is_sparse_outer_margin_band(image, box, gray=gray, fill="white")
+        and _has_clear_bottom_margin_below(image, box, gray=gray, fill="white")
+    )
+
+
+def _read_ruled_footer_triplet(
+    image: Image.Image, box: list[int], user_model: dict[str, Any] | None,
+) -> tuple[str, float]:
+    """Independently verify one three-digit printed folio at local scales."""
+    candidate_mask = _local_ocr_mask(image, box)
+    if (candidate_mask is None or _mark_runs_off_the_sheet(image, box, candidate_mask)
+            or len(_split_local_ocr_glyphs(candidate_mask)) != 3):
+        return "", 0.0
+    x1, y1, x2, y2 = box
+    pad = 4
+    crop = image.convert("L").crop((x1-pad, y1-pad, x2+pad, y2+pad))
+    accepted: dict[str, list[float]] = {}
+    for scale in (1.0, 0.85, 1.15, 0.80):
+        sample = crop.resize(
+            (round(crop.width * scale), round(crop.height * scale)), Image.Resampling.LANCZOS
+        )
+        border = round(pad * scale)
+        rect = [border, border, sample.width-border, sample.height-border]
+        text, confidence = _recognize_local_digit_group(
+            sample, rect, user_model, strict_footer_triplet=True
+        )
+        if len(text) == 3 and text.isascii() and text.isdecimal() and not text.startswith("0"):
+            accepted.setdefault(text, []).append(confidence)
+            if len(accepted) > 1:
+                return "", 0.0
+    if not accepted:
+        return "", 0.0
+    text, scores = next(iter(accepted.items()))
+    return (text, min(scores)) if len(scores) >= 2 else ("", 0.0)
+
+
 def _recognize_scaled_isolated_folio(
     image: Image.Image, box: list[int], user_model: dict[str, Any] | None
 ) -> tuple[str, float]:
@@ -1136,136 +1281,6 @@ def _recognize_scaled_isolated_folio(
     if not number or alternate[1][0] != number or (valid_primary and number not in valid_primary):
         return "", 0.0
     return number, min(score for _, score in alternate)
-
-
-def _is_ruled_outer_footer(
-    image: Image.Image, box: list[int], gray: Any = None,
-) -> bool:
-    """Verify three-digit retry geometry on the outside of either page."""
-    from . import models
-
-    w, h = image.size
-    x1, y1, x2, y2 = box
-    gh = y2 - y1
-    page_w = w / 2 if w > h else w
-    edge = min((x1 + x2) / 2, w - (x1 + x2) / 2) / page_w
-    if not (0.055 <= edge <= 0.22 and 0.91 * h <= y1 < y2 <= 0.998 * h
-            and 0.008 * h <= gh <= 0.025 * h and 1.15 * gh <= x2-x1 <= 3.2 * gh):
-        return False
-    if gray is None:
-        gray = models.np.asarray(image.convert("L"))
-    # A true panel rule just above the group gives an independent cue. It
-    # must span almost the full mark, with clean paper separating the two.
-    roof = gray[max(0, y1-max(10, gh)):y1-3, x1:x2]
-    gap = gray[y1-3:y1, x1:x2]
-    if len(roof) < 2 or not gap.size or float(models.np.mean(gap < 200)) > 0.06:
-        return False
-    solid = models.np.mean(roof < 160, axis=1) >= 0.78
-    if not bool(models.np.any(solid[:-1] & solid[1:])):
-        return False
-    return (
-        _is_quiet_margin_box(image, box, gray=gray)
-        and _is_sparse_outer_margin_band(image, box, gray=gray, fill="white")
-        and _has_clear_bottom_margin_below(image, box, gray=gray, fill="white")
-    )
-
-
-def _include_detached_footer_mark(box: list[int], gray: Any) -> list[int]:
-    """Include a small detached baseline dot/comma in the cleanup box only."""
-    from . import models
-
-    x, y, X, Y = box
-    gh = Y-y
-    left, top = max(x, X-max(2, gh//7)), Y-max(3, gh//4)
-    right = min(gray.shape[1], X+max(3, gh//3))
-    bottom = min(gray.shape[0], Y+max(3, gh//4))
-    region = gray[top:bottom, left:right]
-    if min(region.shape) < 3:
-        return box
-    count, _, stats, _ = models.cv2.connectedComponentsWithStats(
-        (region < 225).astype(models.np.uint8), 8
-    )
-    marks = [row for row in stats[1:count]
-             if not ((row[0] == 0 or row[1] == 0) and left+row[0]+row[2] <= X)]
-    if len(marks) != 1:
-        return box
-    dx, dy, w, h, area = (int(value) for value in marks[0])
-    if not (dx > 0 and dy > 0 and dx+w < region.shape[1] and dy+h < region.shape[0]
-            and 2 <= area <= max(7, round(gh*gh*0.055))
-            and w <= max(3, round(gh*0.24)) and h <= max(4, round(gh*0.36))
-            and top+dy >= Y-max(2, gh//5)):
-        return box
-    return [x, y, max(X, left+dx+w+1), max(Y, top+dy+h+1)]
-
-
-def _read_ruled_footer_triplet(
-    image: Image.Image, box: list[int], user_model: dict[str, Any] | None,
-) -> tuple[str, float]:
-    """Independently verify one three-digit printed folio at local scales."""
-    candidate_mask = _local_ocr_mask(image, box)
-    if (candidate_mask is None or _mark_runs_off_the_sheet(image, box, candidate_mask)
-            or len(_split_local_ocr_glyphs(candidate_mask)) != 3):
-        return "", 0.0
-    x1, y1, x2, y2 = box
-    pad = 4
-    crop = image.convert("L").crop((x1-pad, y1-pad, x2+pad, y2+pad))
-    accepted: dict[str, list[float]] = {}
-    for scale in (1.0, 0.85, 1.15, 0.80):
-        sample = crop.resize(
-            (round(crop.width * scale), round(crop.height * scale)), Image.Resampling.LANCZOS
-        )
-        border = round(pad * scale)
-        rect = [border, border, sample.width-border, sample.height-border]
-        text, confidence = _recognize_local_digit_group(
-            sample, rect, user_model, strict_footer_triplet=True
-        )
-        if len(text) == 3 and text.isascii() and text.isdecimal() and not text.startswith("0"):
-            accepted.setdefault(text, []).append(confidence)
-            if len(accepted) > 1:
-                return "", 0.0
-    if not accepted:
-        return "", 0.0
-    text, scores = next(iter(accepted.items()))
-    return (text, min(scores)) if len(scores) >= 2 else ("", 0.0)
-
-
-def _spread_partner_folio(
-    selected: list[tuple[dict[str, Any], dict[str, Any]]],
-    confirmed: list[tuple[dict[str, Any], dict[str, Any]]],
-    size: tuple[int, int],
-) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """The best folio of a spread's other half, when it prints like the first.
-
-    The two pages of a spread are numbered in one type at nearby baselines.
-    Scan alignment can shift one page vertically by a glyph's height; a much
-    larger shift or a different glyph size is not a matching folio.
-    ``confirmed`` is sorted by confidence, so the first match in the other
-    half is that half's best.
-    """
-    width, height = size
-    if width <= height or not selected:
-        return None
-    box = selected[0][0]["box"]
-    box_height = max(1, box[3] - box[1])
-
-    def half(candidate_box: list[int]) -> bool:
-        return (candidate_box[0] + candidate_box[2]) < width
-
-    for candidate, decision in confirmed[1:]:
-        other = candidate["box"]
-        if half(other) == half(box):
-            continue
-        other_height = max(1, other[3] - other[1])
-        if abs(other_height - box_height) > max(3, 0.35 * max(box_height, other_height)):
-            continue
-        # The Berserk 84/85 spread has equally sized 31 px folios offset by
-        # 23 px. Half a glyph's height discarded one valid reading. Use the
-        # shorter height so the tolerance is independent of confidence order
-        # without letting a taller candidate inflate it.
-        if abs(other[3] - box[3]) > max(3, min(box_height, other_height)):
-            continue
-        return candidate, decision
-    return None
 
 
 def detect_page_numbers_locally(
@@ -1317,6 +1332,19 @@ def detect_page_numbers_locally(
                 learned_item["id"] = f"L{len(candidates) + 1:02d}"
                 candidates.append(learned_item)
                 known_boxes.add(tuple(item["box"]))
+    from ._learned_folio import learned_footer_candidates, learned_plain_paper_box
+
+    learned_footers = learned_footer_candidates(image, user_model, y_offset)
+    for index, (box, digits, confidence) in enumerate(learned_footers, 1):
+        # The stronger taught-font read replaces duplicate generic OCR. Do
+        # not change the ordinary path when there is no verified match.
+        candidates = [
+            item for item in candidates
+            if _boxes_overlap_ratio(box, item["box"]) < 0.50
+        ]
+        candidates.append({
+            "id": f"F{index:02d}", "box": box, "learnedFooter": (digits, confidence)
+        })
     exact_ids: dict[str, dict[str, Any]] = {}
     for example in exact_positive:
         scaled = _scale_example_box(example, image.size)
@@ -1339,12 +1367,14 @@ def detect_page_numbers_locally(
     footer_gray = None
     for candidate in candidates:
         exact = exact_ids.get(candidate["id"])
-        recognized, confidence = (
-            (str(exact.get("digits") or ""), 1.0)
-            if exact is not None
-            else _recognize_local_digit_group(image, candidate["box"], user_model)
-        )
-        isolated_footer = False
+        taught_footer = candidate.get("learnedFooter")
+        if exact is not None:
+            recognized, confidence = str(exact.get("digits") or ""), 1.0
+        elif taught_footer:
+            recognized, confidence = taught_footer
+        else:
+            recognized, confidence = _recognize_local_digit_group(image, candidate["box"], user_model)
+        isolated_footer = bool(taught_footer)
         ruled_footer = False
         initial_confidence = confidence
         if not recognized and exact is None and _is_isolated_printed_folio(image, candidate["box"]):
@@ -1376,7 +1406,7 @@ def detect_page_numbers_locally(
             _boxes_overlap_ratio(candidate["box"], box) >= 0.50
             for box in exact_boxes
         )
-        off_profile = exact is None and not _candidate_matches_learned_profile(
+        off_profile = exact is None and not taught_footer and not _candidate_matches_learned_profile(
             candidate["box"], image.size, learned_profile, len(recognized)
         )
         below_minimum = bool(recognized and recognized.isascii() and recognized.isdecimal()
@@ -1403,6 +1433,10 @@ def detect_page_numbers_locally(
             "isolatedFooter": isolated_footer,
             "ruledFooterTriplet": ruled_footer,
         }
+        if (is_number and exact is None and not isolated_footer
+                and len(recognized) >= 2 and learned_plain_paper_box(image, candidate["box"], user_model)):
+            # Use neighboring paper without extending the mask over a panel.
+            decision["isolatedFooter"] = True
         decisions.append(decision)
         if is_number:
             confirmed.append((candidate, decision))
@@ -1662,90 +1696,6 @@ def _erase_sheet_edge_lines(image: Image.Image) -> tuple[Image.Image, bool]:
     return painted if image.mode == "RGB" else painted.convert(image.mode), True
 
 
-def _erase_pale_scan_specks(image: Image.Image):
-    """Remove tiny neutral-gray marks isolated on white paper outside a frame.
-
-    Require a broad, strongly inked frame and a white collar around the
-    fragment. Corner locality, contrast and size rule out crop anchors like
-    captions, outlines, gradients and dark artwork. Never edit the source.
-    """
-    from . import models
-
-    models._ensure_imports()
-    np, cv = models.np, models.cv2
-    w, h = image.size
-    scale = min(w, h)
-    if scale < 400:
-        return image, frozenset()
-
-    rgb = None
-    gray = np.asarray(image.convert("L"))
-    limit = max(20, round(scale * 0.12))
-    length = max(8, round(scale * 0.029))
-    max_area = max(24, round(scale * scale * 0.00012))
-    collar = max(3, round(scale * 0.004))
-    gap = max(6, round(scale * 0.006))
-    lookahead = max(8, round(scale * 0.014))
-    result = None
-    changed = set()
-
-    def orientations(a):
-        return {"top": a, "bottom": a[::-1], "left": np.swapaxes(a, 0, 1),
-                "right": np.swapaxes(a, 0, 1)[::-1]}
-
-    views = None
-    for side, full in orientations(gray).items():
-        strip = full[:limit + lookahead]
-        ink = strip <= 96
-        lead = np.flatnonzero(np.sum(ink, axis=1) >= max(12, round(full.shape[1] * 0.025)))
-        if not lead.size:
-            continue
-        fence = int(lead[0])
-        if fence < collar * 2 + gap or fence >= limit:
-            continue
-        if np.count_nonzero(np.any(ink[fence:fence + lookahead], axis=0)) < full.shape[1] * 0.66:
-            continue
-        field = strip[:fence - gap]
-        if float(np.mean(field >= 246)) < 0.991:
-            continue
-        marks = (field < 245).astype(np.uint8)
-        joined = cv.dilate(marks, np.ones((3, 3), dtype=np.uint8))
-        count, labels, stats, _ = cv.connectedComponentsWithStats(joined, connectivity=8)
-        # A cluster of lettering or a textured area is not isolated dust.
-        if not 1 < count <= 4:
-            continue
-        for label, (x, y, ww, hh, _) in enumerate(stats[1:], 1):
-            x, y, ww, hh = map(int, (x, y, ww, hh))
-            if max(ww, hh) > length or x < collar or y < collar:
-                continue
-            if x + ww + collar > field.shape[1] or y + hh + collar > field.shape[0]:
-                continue
-            center = x + ww / 2
-            if min(center, field.shape[1] - center) > field.shape[1] * 0.20:
-                continue
-            local_labels = labels[y - collar:y + hh + collar, x - collar:x + ww + collar]
-            if views is None:
-                rgb = np.asarray(image.convert("RGB"))
-                views = orientations(rgb)
-            roi = views[side][y - collar:y + hh + collar, x - collar:x + ww + collar]
-            component = local_labels == label
-            paper = roi[~component]
-            levels = roi[component]
-            marked = levels[np.min(levels, axis=1) < 245]
-            if (not len(marked) or len(marked) > max_area or marked.min() < 170
-                    or np.max(np.ptp(marked, axis=1)) > 5
-                    or not len(paper) or float(np.mean(np.min(paper, axis=1) >= 246)) < 0.98):
-                continue
-            if result is None:
-                result = rgb.copy()
-            output = orientations(result)[side][y - collar:y + hh + collar, x - collar:x + ww + collar]
-            output[component] = np.median(paper, axis=0).astype(np.uint8)
-            changed.add(side)
-    if result is None:
-        return image, frozenset()
-    return Image.fromarray(result), frozenset(changed)
-
-
 def _crop_foreground_mask(image: Image.Image, ignore_mask=None):
     """Classify content against a uniform RGB border, with black/white fallback."""
     from . import models
@@ -1769,7 +1719,7 @@ def _crop_foreground_mask(image: Image.Image, ignore_mask=None):
     return finish(*_raw_crop_foreground(image))
 
 
-def _clear_sparse_side_specks(foreground):
+def _clear_sparse_side_specks(foreground, image=None):
     """Ignore tiny disconnected scan flecks beyond the page's side content.
 
     On dark scans, several three-pixel white flecks can form a short run of
@@ -1820,6 +1770,18 @@ def _clear_sparse_side_specks(foreground):
         if int(models.np.sum(areas[flecks])) > margin_width * height * 0.003:
             continue
         discard |= flecks
+    # Pale scanner dust at the very bottom of a black border can create
+    # several consecutive active rows. Never discard bright marks, an
+    # isolated punctuation mark, or anything close to the last panel.
+    if image is not None:
+        bottom = int(models.np.max(components[~tiny, 1] + components[~tiny, 3]))
+        gap = height - bottom
+        flecks = tiny & (components[:, 1] >= height - round(height * .02))
+        if (gap >= .04 * height and models.np.count_nonzero(flecks) >= 6
+                and models.np.sum(areas[flecks]) <= gap * width * .003
+                and image.crop((0, height - round(height * .04), width, height))
+                .convert("L").getextrema()[1] < 96):
+            discard |= flecks
     if not models.np.any(discard):
         return foreground
     cleaned = foreground.copy()
@@ -2178,6 +2140,47 @@ def _horizontal_gradient_edge_depths(image: Image.Image) -> dict[str, int]:
     }
 
 
+def _framed_edge_inside_side_gradients(image, side_depths, edge_depth, margin, *, edge):
+    """Find a long frame boundary separating paper from the panel corridor.
+
+    Measure either end in the same orientation; no output pixels are flipped.
+    Return the boundary in the original source coordinates.
+    """
+    from . import models
+
+    w, h = image.size
+    dl, dr = (side_depths.get(side, 0) for side in ("left", "right"))
+    if (w >= h or not .025 * h <= edge_depth <= .13 * h
+            or min(dl, dr) < max(margin + 4, .035 * w)
+            or max(dl, dr) > min(.17 * w, 1.65 * min(dl, dr))):
+        return None
+    inset = max(8, round(.025 * w))
+    x0, x1 = dl + inset, w - dr - inset
+    y0 = round(.84 * h)
+    models._ensure_imports()
+    if edge == "top":
+        gray = models.np.asarray(image.crop((x0, 0, x1, h - y0)).convert("L"))[::-1]
+    else:
+        gray = models.np.asarray(image.crop((x0, y0, x1, h)).convert("L"))
+    # Where the gradient masks the paper on the physical page edges, it
+    # must still be clean white paper across the artwork corridor.
+    dark = (gray <= 55).mean(axis=1)
+    white = gray >= 228
+    runs = models.np.flatnonzero(dark >= .90)
+    for row in reversed(runs):
+        if not (round(.89 * h) <= y0 + row <= h - edge_depth):
+            continue
+        lead = max(3, round(.005 * h))
+        tail = white[row + lead:]
+        if len(tail) < round(.022 * h) or white[row + lead:row + 2 * lead].mean() < .995:
+            continue
+        if not tail.all(axis=0).mean() >= .985 or tail.mean() < .999:
+            continue
+        boundary = y0 + int(row) + lead - 1
+        return h - 1 - boundary if edge == "top" else boundary
+    return None
+
+
 def _gradient_aspect_crop_box(
     image: Image.Image,
     target_size: tuple[int, int] | None,
@@ -2231,10 +2234,54 @@ def _gradient_aspect_crop_box(
             take_second += min(second - take_second, remainder)
         return take_first, take_second
 
+    side_depths = None
+    if (valid_target and not left and right == width - 1
+            and not {"left", "top", "right", "bottom"} & locked
+            and bool(top) != (bottom < height - 1)
+            and abs(width * target_height / ((bottom - top + 1) * target_width) - 1) <= .015):
+        edge = "top" if top else "bottom"
+        if horizontal_depths.get(edge):
+            side_depths = _vertical_gradient_side_depths(image)
+            frame_edge = _framed_edge_inside_side_gradients(
+                image, side_depths, horizontal_depths[edge], preserved_margin, edge=edge,
+            )
+            if frame_edge is not None:
+                if edge == "top":
+                    top = max(top, frame_edge - preserved_margin)
+                else:
+                    bottom = min(bottom, frame_edge + preserved_margin)
+                # Retain original screened fields wherever the final canvas
+                # needs width: trimming to the frame would add new white bars.
+                want = round((bottom - top + 1) * target_width / target_height)
+                cap_left = side_depths["left"] - preserved_margin
+                cap_right = side_depths["right"] - preserved_margin
+                cut = min(max(0, width - want), cap_left + cap_right)
+                # Center the artwork, not the physical scan edges.
+                left = min(cap_left, cut, max(0, cut - cap_right,
+                           round((cut + cap_left - cap_right) / 2)))
+                right = width - 1 - (cut - left)
+                return left, top, right, bottom
+
     projected_width = right - left + 1
     projected_height = bottom - top + 1
+    if (valid_target and (top or bottom < height - 1)
+            and bool(left) != (right < width - 1)
+            and projected_width * target_height < projected_height * target_width):
+        # A full-bleed panel opposite a solid black margin can reach the
+        # target width simply by retaining more of the original margin.
+        side = "left" if left else "right"
+        needed = math.ceil(projected_height * target_width / target_height) - projected_width
+        available = left if left else width - 1 - right
+        if side not in locked and 0 < needed <= available:
+            x = left - needed if left else right + 1
+            if image.crop((x, top, x + needed, bottom + 1)).convert("L").getextrema()[1] <= 16:
+                if left:
+                    left -= needed
+                else:
+                    right += needed
     if valid_target and projected_width * target_height > projected_height * target_width:
-        side_depths = _vertical_gradient_side_depths(image)
+        if side_depths is None:
+            side_depths = _vertical_gradient_side_depths(image)
         capacities = {
             "left": 0
             if "left" in locked or left > 0
@@ -2348,7 +2395,7 @@ def _find_blank_edge_candidate(
     if width < 8 or height < 8:
         return None
     foreground, background = _crop_foreground_mask(image, ignore_mask)
-    foreground = _clear_sparse_side_specks(foreground)
+    foreground = _clear_sparse_side_specks(foreground, image)
     if background is not None:
         background_luma = (77 * background[0] + 150 * background[1] + 29 * background[2]) >> 8
         if background_luma < 128 and float(models.np.mean(foreground)) < 0.12:
@@ -2845,6 +2892,292 @@ def render_candidate(image: Image.Image, candidate: CropCandidate, margin: int =
     return image.crop((left, top, right + 1, bottom + 1))
 
 
+def _erase_pale_scan_specks(image: Image.Image):
+    """Remove tiny neutral-gray marks isolated on white paper outside a frame.
+
+    Require a broad, strongly inked frame and a white collar around the
+    fragment. Corner locality, contrast and size rule out crop anchors like
+    captions, outlines, gradients and dark artwork. Never edit the source.
+    """
+    from . import models
+
+    models._ensure_imports()
+    np, cv = models.np, models.cv2
+    w, h = image.size
+    scale = min(w, h)
+    if scale < 400:
+        return image, frozenset()
+
+    rgb = None
+    gray = np.asarray(image.convert("L"))
+    limit = max(20, round(scale * 0.12))
+    length = max(8, round(scale * 0.029))
+    max_area = max(24, round(scale * scale * 0.00012))
+    collar = max(3, round(scale * 0.004))
+    gap = max(6, round(scale * 0.006))
+    lookahead = max(8, round(scale * 0.014))
+    result = None
+    changed = set()
+
+    def orientations(a):
+        return {"top": a, "bottom": a[::-1], "left": np.swapaxes(a, 0, 1),
+                "right": np.swapaxes(a, 0, 1)[::-1]}
+
+    views = None
+    for side, full in orientations(gray).items():
+        strip = full[:limit + lookahead]
+        ink = strip <= 96
+        lead = np.flatnonzero(np.sum(ink, axis=1) >= max(12, round(full.shape[1] * 0.025)))
+        if not lead.size:
+            continue
+        fence = int(lead[0])
+        if fence < collar * 2 + gap or fence >= limit:
+            continue
+        if np.count_nonzero(np.any(ink[fence:fence + lookahead], axis=0)) < full.shape[1] * 0.66:
+            continue
+        field = strip[:fence - gap]
+        if float(np.mean(field >= 246)) < 0.991:
+            continue
+        marks = (field < 245).astype(np.uint8)
+        joined = cv.dilate(marks, np.ones((3, 3), dtype=np.uint8))
+        count, labels, stats, _ = cv.connectedComponentsWithStats(joined, connectivity=8)
+        # A cluster of lettering or a textured area is not isolated dust.
+        if not 1 < count <= 4:
+            continue
+        for label, (x, y, ww, hh, _) in enumerate(stats[1:], 1):
+            x, y, ww, hh = map(int, (x, y, ww, hh))
+            if max(ww, hh) > length or x < collar or y < collar:
+                continue
+            if x + ww + collar > field.shape[1] or y + hh + collar > field.shape[0]:
+                continue
+            center = x + ww / 2
+            if min(center, field.shape[1] - center) > field.shape[1] * 0.20:
+                continue
+            local_labels = labels[y - collar:y + hh + collar, x - collar:x + ww + collar]
+            if views is None:
+                rgb = np.asarray(image.convert("RGB"))
+                views = orientations(rgb)
+            roi = views[side][y - collar:y + hh + collar, x - collar:x + ww + collar]
+            component = local_labels == label
+            paper = roi[~component]
+            levels = roi[component]
+            marked = levels[np.min(levels, axis=1) < 245]
+            if (not len(marked) or len(marked) > max_area or marked.min() < 170
+                    or np.max(np.ptp(marked, axis=1)) > 5
+                    or not len(paper) or float(np.mean(np.min(paper, axis=1) >= 246)) < 0.98):
+                continue
+            if result is None:
+                result = rgb.copy()
+            output = orientations(result)[side][y - collar:y + hh + collar, x - collar:x + ww + collar]
+            output[component] = np.median(paper, axis=0).astype(np.uint8)
+            changed.add(side)
+    if result is None:
+        return image, frozenset()
+    return Image.fromarray(result), frozenset(changed)
+
+
+def _erase_corner_scan_fringe(image: Image.Image) -> tuple[Image.Image, bool]:
+    """Remove a faint scanner streak confined to the end of a physical side.
+
+    It must be on nearly white paper, attached to the very last columns, and
+    separated from art by a white inner fence and a clean band above it.
+    Dark ink, color, wider edge fields and features entering from the artwork
+    are not candidates.
+    """
+    import numpy as np
+
+    width, height = image.size
+    if width < 400 or height < 500 or width >= height:
+        return image, False
+    lane = max(11, min(64, round(width * .036)))
+    fence = max(12, round(width * .025))
+    depth = round(height * .17)
+    near = max(3, round(width * .004))
+    collar = max(6, round(height * .008))
+    src = np.asarray(image.convert("RGB"))
+    result = None
+    for flip_y in (False, True):
+        for flip_x in (False, True):
+            oriented = src[::-1] if flip_y else src
+            oriented = oriented[:, ::-1] if flip_x else oriented
+            gray = oriented[-depth:, -(lane + fence):].min(axis=2)
+            edge = gray[:, -lane:]
+            rows = np.flatnonzero(np.any(edge[:, -near:] < 246, axis=1))
+            if not len(rows) or rows[0] < collar or len(edge) - rows[0] < height * .045:
+                continue
+            start = int(rows[0])
+            if np.mean(edge[start - collar:start] >= 249) < .99:
+                continue
+            if np.mean(gray[start:, :fence] >= 247) < .995:
+                continue
+            tail = edge[start:]
+            if np.min(tail) < 194 or np.mean(tail < 246) > .16:
+                continue
+            if np.mean(np.min(tail[:, -near:], axis=1) < 246) < .60:
+                continue
+            # It may broaden where the end of the sheet curls, but the
+            # earlier part has to hug the outermost scan columns.
+            stem = tail[:max(1, round(len(tail) * .70)), :-max(4, near + 2)]
+            if np.mean(stem < 244) > .003:
+                continue
+            terminal = oriented[height - depth + start:, -lane:]
+            marked = terminal[tail < 246]
+            if not len(marked) or np.max(np.ptp(marked, axis=1)) > 6:
+                continue
+            if result is None:
+                result = src.copy()
+            dest = result[::-1] if flip_y else result
+            dest = dest[:, ::-1] if flip_x else dest
+            dest[height - depth + start:, -lane:] = 255
+    return (Image.fromarray(result), True) if result is not None else (image, False)
+
+
+def _bright_scan_side_trim(image: Image.Image) -> tuple[int, int]:
+    """Detect a hairline of scanner glare on the edge of a dark portrait scan.
+
+    Look for a continuously pale sliver at the actual cut of the scan and a
+    narrow, matching grey halo at both ends against almost-solid dark ink.
+    Sharp white borders, partial streaks and edges within the illustration
+    are left alone. Return the number of raw columns to discard per side.
+    """
+    import numpy as np
+
+    w, h = image.size
+    if w < 400 or h < 500 or w >= h:
+        return 0, 0
+    sample = max(18, round(h * .024))
+    max_bright = min(4, max(2, round(w * .004)))
+    rgb = np.asarray(image.convert("RGB"))
+    def flare_mixed_paper(levels, rgb_scan):
+        # A scan can run from white paper into screened black. In that
+        # case glare need not be pale through the noisy transition, but it
+        # must persist through a long, dark terminal band at the physical cut.
+        for edge in (slice(None), slice(None, None, -1)):
+            p, color = levels[edge], rgb_scan[edge]
+            if (p[:sample, :15] >= 245).mean() < .995:
+                continue
+            q = p[-round(h * .20):]
+            if (q[:, :2] >= 216).mean() < .97:
+                continue
+            if (q[:, 3:14] <= 32).mean() < .993:
+                continue
+            halo = q[:, 2].astype(float)
+            if not (35 <= np.median(halo) <= 180 and (halo >= 15).mean() >= .96
+                    and (halo <= 198).mean() >= .97):
+                continue
+            if (np.ptp(color[-len(q):, :3], axis=2) > 6).mean() > .005:
+                continue
+            return 3
+        return 0
+
+    trims = []
+    for cols in (rgb, rgb[:, ::-1]):
+        scan = cols[:, :max_bright + 19]
+        levels = scan.min(axis=2)
+        tails = (levels[:sample], levels[-sample:])
+        # One or more near-white outer columns must continue across art as
+        # well as across both dark ends of the scan.
+        bright = 0
+        for pos in range(max_bright):
+            if all(np.mean(end[:, pos] >= 220) >= .985 for end in tails) and np.mean(levels[:, pos] >= 185) >= .98:
+                bright += 1
+            else:
+                break
+        if not bright:
+            trims.append(flare_mixed_paper(levels, scan))
+            continue
+        fringe = bright
+        # The boundary contains one optically blurred mid-grey column. Its
+        # shade must agree at the two dark ends; no blank border is inferred.
+        dark_tails = [end for end in tails if np.mean(end[:, fringe+1:fringe+15] <= 28) >= .995]
+        white_tails = [end for end in tails if np.mean(end[:, fringe:fringe+15] >= 245) >= .995]
+        medians = [float(np.median(end[:, fringe])) for end in dark_tails]
+        dark_rows = np.mean(levels[:, fringe+1:fringe+15] <= 28, axis=1) >= .995
+        # At a white-to-black transition the scanner glare disappears into
+        # the white paper. Require the same grey halo wherever the side is
+        # dark, with sustained evidence even if only one terminal end is dark.
+        if not (dark_tails and len(dark_tails) + len(white_tails) == 2
+                and all(55 <= v <= 190 for v in medians) and max(medians) - min(medians) <= 18
+                and all(np.mean((end[:, fringe] >= 48) & (end[:, fringe] <= 198)) >= .99 for end in dark_tails)
+                and (len(dark_tails) == 2 or np.mean(dark_rows) >= .20)
+                and np.mean(np.abs(levels[dark_rows, fringe].astype(float) - medians[0]) <= 21) >= .90
+                and np.mean(np.ptp(scan[:, :fringe+1], axis=2) > 6) <= .005):
+            trims.append(flare_mixed_paper(levels, scan))
+            continue
+        trims.append(fringe + 1)
+    return tuple(trims)
+
+
+def _erase_isolated_pale_corner_tick(image: Image.Image) -> tuple[Image.Image, bool]:
+    """Erase an isolated thin, neutral scanner smudge on white corner paper."""
+    import numpy as np
+
+    w, h = image.size
+    if w < 500 or h < 600 or w >= h:
+        return image, False
+    cw, ch = round(w * .042), round(h * .042)
+    rgb = np.asarray(image.convert("RGB"))
+    result = None
+    for vertical in (False, True):
+        for horizontal in (False, True):
+            side = rgb[::-1] if vertical else rgb
+            if horizontal:
+                side = side[:, ::-1]
+            zone = side[:ch, :cw]
+            gray = zone.min(axis=2)
+            y, x = np.where(gray < 215)
+            if not 6 <= len(y) <= max(34, round(w * .04)):
+                continue
+            l, r, t, b = int(x.min()), int(x.max()) + 1, int(y.min()), int(y.max()) + 1
+            if not (5 <= b-t <= max(14, round(h * .018))
+                    and r-l <= max(3, round(w * .004))
+                    and t >= 5 and l >= 5 and r <= cw-7 and b <= ch-7
+                    and np.mean(gray >= 245) >= .94 and gray.min() >= 105
+                    and np.max(np.ptp(zone[gray < 215], axis=1)) <= 6):
+                continue
+            # Clear a small feather around the same streak, but not any
+            # adjoining texture or anything outside the blank corner.
+            if not (np.mean(side[:ch, cw:cw+12].min(axis=2) >= 245) >= .99
+                    and np.mean(side[ch:ch+8, :cw].min(axis=2) >= 245) >= .99):
+                continue
+            if result is None:
+                result = rgb.copy()
+            dest = result[::-1] if vertical else result
+            if horizontal:
+                dest = dest[:, ::-1]
+            dest[max(0, t-8):b+5, max(0, l-6):r+6] = 255
+    return (Image.fromarray(result), True) if result is not None else (image, False)
+
+
+def _solid_black_cap_before_inset_art(image: Image.Image) -> int:
+    """Find the first mark after a narrow, solid black top margin.
+
+    Use the original pixels across the whole width, not the thresholded
+    foreground mask: a dim frame or tiny mark still ends the safe margin.
+    """
+    from . import models
+
+    w, h = image.size
+    if w >= h or min(w, h) < 250:
+        return 0
+    models._ensure_imports()
+    np = models.np
+    limit = round(h * .085)
+    cap = np.asarray(image.crop((0, 0, w, limit)).convert("RGB"))
+    first_marks = np.flatnonzero(cap.max(axis=(1, 2)) > 3)
+    if not first_marks.size:
+        return 0
+    edge = int(first_marks[0])
+    if not round(h * .023) <= edge <= round(h * .052):
+        return 0
+    # Require real inset content close behind the first mark, not a speck
+    # followed by a large intentional black area or a blank black page.
+    occupied = (cap[edge:].max(axis=2) >= 55).mean(axis=1) >= .09
+    if np.count_nonzero(occupied[:round(h * .029)]) < max(4, round(h * .012)):
+        return 0
+    return edge
+
+
 def apply_maic_crop(
     image: Image.Image,
     *,
@@ -2854,10 +3187,10 @@ def apply_maic_crop(
     artifact_profiles: list[dict[str, Any]] | None = None,
     artifact_ignore_mask=None,
 ) -> tuple[Image.Image, dict[str, int], bool]:
-    """Apply the conservative MAiC margin crop used by conversion and preview.
+    """Apply the conservative maic margin crop used by conversion and preview.
 
     The retained margin is 0.6% of the original shorter side by default, as in
-    MAiC Mini. Ambiguous edges are kept, and a side cropped in one pass is
+    maic Mini. Ambiguous edges are kept, and a side cropped in one pass is
     locked so subsequent discovery passes cannot consume the retained margin,
     as is an edge carrying a caption panel.
     Verified top/bottom gradient fields are reduced to their first content.
@@ -2871,10 +3204,28 @@ def apply_maic_crop(
     bounds = {"top": 0, "bottom": source_height - 1, "left": 0, "right": source_width - 1}
     if source_width < 8 or source_height < 8:
         return working, bounds, False
+    # Trim scanner glare before classifying ink, and report the correction
+    # in original image coordinates for crop previews and sidecar callers.
+    trim_left, trim_right = _bright_scan_side_trim(working)
+    if trim_left or trim_right:
+        xmax = source_width - trim_right
+        working = working.crop((trim_left, 0, xmax, source_height))
+        bounds.update(left=trim_left, right=xmax - 1)
+        if artifact_ignore_mask is not None:
+            from . import models
+
+            models._ensure_imports()
+            mask = models.np.asarray(artifact_ignore_mask, dtype=models.np.uint8)
+            if mask.shape[:2] != (source_height, source_width):
+                mask = models.cv2.resize(mask, (source_width, source_height), interpolation=models.cv2.INTER_NEAREST)
+            artifact_ignore_mask = mask[:, trim_left:xmax]
     # A scan's sheet-edge line is painted out before anything is measured:
     # left in, it joins whatever reaches that edge into one component that
     # spans the page and holds every margin.
     working, erased = _erase_sheet_edge_lines(working)
+    working, erased_corner = _erase_corner_scan_fringe(working)
+    working, erased_tick = _erase_isolated_pale_corner_tick(working)
+    erased = erased or erased_corner or erased_tick
     working, speck_edges = _erase_pale_scan_specks(working)
     erased = erased or bool(speck_edges)
 
@@ -2901,7 +3252,9 @@ def apply_maic_crop(
     # it to the second because taking the left margin put the caption four
     # pixels past the share of the width a caption may cover.
     locked: set[str] = set(_terminal_caption_panel_edges(working))
-    applied = erased
+    # Removing scanner glare is not a margin-crop pass. The cleaned side
+    # can still contain a real blank field to crop below.
+    applied = erased or bool(trim_left or trim_right)
 
     for _ in range(max(1, min(4, int(max_passes)))):
         candidate = _find_blank_edge_candidate(
@@ -2938,6 +3291,16 @@ def apply_maic_crop(
                 if proposed != (0, 0, width - 1, height - 1):
                     regular_box = proposed
 
+        if (regular_box is not None and not regular_box[1] and "top" not in locked
+                and regular_box[0] > 0 and regular_box[2] < width - 1):
+            # The normal detector sometimes keeps a black top field when the
+            # first inset panel has a narrow, low-contrast edge. Only override
+            # that ambiguity if both sides are already safe and every pixel
+            # above the first mark independently confirms a solid black cap.
+            cap = _solid_black_cap_before_inset_art(working)
+            top_keep = max(preserved_margin, math.ceil(height * margin_percent / 100))
+            if cap > top_keep:
+                regular_box = (regular_box[0], cap - top_keep, regular_box[2], regular_box[3])
         crop_box = _gradient_aspect_crop_box(
             working,
             target_size,
@@ -4406,10 +4769,14 @@ def create_autonomous_blueprint(archive_snapshot=lambda: {}) -> Blueprint:
         profiles = _load_artifact_profiles("")
         if profile_id:
             profiles = [profile for profile in profiles if str(profile.get("id") or "").lower() == profile_id]
-        if not profiles:
-            return fail("Artifact profile not found", code=EC.INVALID_PATH, status=404)
-
         from .kcc_scan import _load_image_bytes
+        from ._reviewed_cleanup import load_review, review_at_path, logo_matches
+
+        roots = state.get("allowed_read_roots", [])
+        scope = str(data.get("scope_path") or "")
+        reviewed = load_review(scope) if scope and is_under_allowed_root(scope, roots) and not profile_id else {}
+        if not profiles and not reviewed:
+            return fail("Artifact profile not found", code=EC.INVALID_PATH, status=404)
 
         matches = []
         failed = 0
@@ -4425,7 +4792,11 @@ def create_autonomous_blueprint(archive_snapshot=lambda: {}) -> Blueprint:
                     continue
                 with Image.open(io.BytesIO(image_bytes)) as opened:
                     image = ImageOps.exif_transpose(opened).convert("RGB")
-                _ignore_mask, page_matches = _peripheral_artifact_ignore_mask(image, profiles)
+                logged, _row = review_at_path(source_path, scope, image_bytes, image.size, roots, reviewed)
+                if "logos" in logged:
+                    page_matches = logo_matches(logged["logos"])
+                else:
+                    _ignore_mask, page_matches = _peripheral_artifact_ignore_mask(image, profiles)
                 if page_matches:
                     matches.append({
                         "path": source_path,
@@ -4503,7 +4874,10 @@ def create_autonomous_blueprint(archive_snapshot=lambda: {}) -> Blueprint:
         if not scope_path or not isinstance(raw_files, list):
             return fail("scope_path and files are required", code=EC.INVALID_PAYLOAD, status=400)
         from .kcc_scan import _load_image_bytes
+        from ._reviewed_cleanup import load_review, review_at_path, number_decision
 
+        roots = state.get("allowed_read_roots", [])
+        reviewed = load_review(scope_path) if is_under_allowed_root(scope_path, roots) else {}
         sequence = PageNumberSequence(data.get("chapter_minimums"))
         excluded = {
             str(value).replace("\\", "/").casefold()
@@ -4536,9 +4910,13 @@ def create_autonomous_blueprint(archive_snapshot=lambda: {}) -> Blueprint:
                     image = ImageOps.exif_transpose(opened).convert("RGB")
                 chapter = str(item.get("chapter_key") if "chapter_key" in item
                               else page_number_chapter(item.get("relPath") or source_path))
-                decision = detect_page_numbers_locally(
-                    image, scope_path=scope_path, minimum_page_number=sequence.minimum(chapter)
-                )
+                logged, row = review_at_path(source_path, scope_path, image_bytes, image.size, roots, reviewed)
+                if "page-numbers" in logged:
+                    decision = number_decision(logged["page-numbers"], row)
+                else:
+                    decision = detect_page_numbers_locally(
+                        image, scope_path=scope_path, minimum_page_number=sequence.minimum(chapter)
+                    )
                 sequence.observe(chapter, decision)
                 if decision.get("has_page_number"):
                     matches.append({
@@ -4546,6 +4924,7 @@ def create_autonomous_blueprint(archive_snapshot=lambda: {}) -> Blueprint:
                         "relPath": str(item.get("relPath") or os.path.basename(source_path)),
                         "boxes": decision.get("boxes") or [],
                         "recognizedDigits": decision.get("recognizedDigits") or {},
+                        "selectedIds": decision.get("selectedIds") or [],
                         "confidence": float(decision.get("confidence") or 0.0),
                     })
             except Exception:

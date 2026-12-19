@@ -1113,10 +1113,10 @@ def apply_nocrop_patch(
                                 continue
                             cropped = img[t2:b2+1, l2:r2+1]
                             from PIL import Image as _PILImage_crop
-                            from ._image_pipeline import cropped_page_background, has_gradient_background
+                            from ._image_pipeline import manual_crop_background
 
                             original_rgb = _PILImage_crop.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-                            background = cropped_page_background(
+                            background, keep_reference = manual_crop_background(
                                 original_rgb,
                                 _PILImage_crop.fromarray(cv2.cvtColor(cropped, cv2.COLOR_BGR2RGB)),
                             )
@@ -1125,7 +1125,7 @@ def apply_nocrop_patch(
                                 c2e.options.maic_crop_backgrounds[
                                     os.path.normcase(os.path.splitext(fp)[0])
                                 ] = background
-                            if background is not None or has_gradient_background(original_rgb):
+                            if keep_reference:
                                 if crop_background_dir is None:
                                     from tempfile import mkdtemp
                                     crop_background_dir = mkdtemp(prefix="maic-crop-background-")

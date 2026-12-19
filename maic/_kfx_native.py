@@ -1,6 +1,6 @@
 """Native KFX generation for image-only fixed-layout comics.
 
-MAiC builds page images and the KFX fragment graph directly without the
+maic builds page images and the KFX fragment graph directly without the
 EPUB-to-KPF round trip through Kindle Previewer. The Python implementation
 uses kfxlib for Ion/YJ types and final container serialization.
 """
@@ -187,7 +187,7 @@ def build_native_kfx_book(
     image_fit : {"box", "contain"}
         Which of the two style profiles found in Amazon's own comics to emit.
 
-        ``"box"`` reproduces the profile MAiC's postprocess targets today
+        ``"box"`` reproduces the profile maic's postprocess targets today
         (B09YVK8W81, B0FH45YTXR and others): ``sJ`` at 100%x100%, a leaf style
         holding a fixed box and ``$580=$320``.  The image is drawn at the box
         size, so **the box must share the image's aspect ratio** or the page is
@@ -234,9 +234,9 @@ def build_native_kfx_book(
     # page node it is the direction of that box's own content, and a page
     # holding one image has no content that runs either way: all 14 reference
     # store files write $376 on their page nodes even in a right-to-left book,
-    # and so does Amazon's conversion of a MAiC EPUB that asked for RTL (its
+    # and so does Amazon's conversion of a maic EPUB that asked for RTL (its
     # own $538 says $375).  Feeding the book's direction to the nodes as well
-    # was the one thing MAiC did that no reference file does.
+    # was the one thing maic did that no reference file does.
     node_direction_symbol = "$376"
     progression_symbol = "$557"
 
@@ -670,7 +670,7 @@ def build_native_kfx_book(
     # is right; only the label is wrong, and this is the fragment that fixes
     # it: a third nav container beside the TOC and the landmarks.
     #
-    # Measured against a MAiC EPUB that went through Send-to-Kindle and came
+    # Measured against a maic EPUB that went through Send-to-Kindle and came
     # back as KFX (2026-08-23): Amazon builds exactly this, one entry per page
     # labelled "1".."N" pointing at the page's own eid.  That book also
     # declares yj_double_page_spread, so a page list and facing pairs coexist
@@ -736,7 +736,7 @@ def build_native_kfx_book(
     # ComicInfo wins where it says anything; otherwise both fields record who
     # made this file and when.  Amazon's Send-to-Kindle conversion dates a book
     # the same way -- issue_date is the day it ran -- but leaves publisher
-    # empty, which tells a reader nothing, so MAiC signs it instead.
+    # empty, which tells a reader nothing, so maic signs it instead.
     #
     # The cost of a build date is that a volume rebuilt after midnight is no
     # longer byte-identical to the one before it.  The identity fields that
@@ -765,7 +765,7 @@ def build_native_kfx_book(
             ("yj_double_page_spread", 1),
             ("continuous_popup_progression", 0),
         ]),
-        _category("kindle_audit_metadata", [("file_creator", "MAIC")]),
+        _category("kindle_audit_metadata", [("file_creator", "maic")]),
     ]))
 
     b.add("$258", None, _ion_struct(_IS("$169"), reading_order))
@@ -1183,6 +1183,7 @@ def build_kfx_from_dir(
     cleanup_method="lama",
     cleanup_padding=0,
     page_number_scope="",
+    contrast_reference="",
     manga_upscale=0,
     scan_cleanup=False,
     facing_pages=True,
@@ -1286,6 +1287,7 @@ def build_kfx_from_dir(
         cleanup_method=cleanup_method,
         cleanup_padding=cleanup_padding,
         page_number_scope=page_number_scope or str(source_dir),
+        contrast_reference=contrast_reference,
         manga_upscale=manga_upscale,
         scan_cleanup=scan_cleanup,
         facing_pages=facing_pages,
@@ -1361,7 +1363,7 @@ def content_identity(title, page_groups):
     comes out byte-different and the reader treats a replaced file as the same
     book it already indexed.
 
-    The shapes follow a MAiC book built through Kindle Previewer that does show
+    The shapes follow a maic book built through Kindle Previewer that does show
     its cover in standby: ASIN and content_id are the same 32 characters over
     [0-9A-Z] that kfxlib's own generator produces, the asset id is a container
     id, and the book id is 22 mixed-case characters.

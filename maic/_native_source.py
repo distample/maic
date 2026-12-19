@@ -185,6 +185,7 @@ def walk_source(root, *, excluded=(), log_fn=None):
                 if normalize_rel(rel) not in excluded_norm:
                     credits_page = {
                         "path": os.path.join(dirpath, name), "rel": rel, "chapter": "",
+                        "is_credits": True,
                     }
                 continue
 

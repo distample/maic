@@ -1,4 +1,4 @@
-"""Native MAiC conversion without a server, browser or KCC."""
+"""Native maic conversion without a server, browser or KCC."""
 from __future__ import annotations
 
 import argparse
@@ -53,7 +53,7 @@ def make_parser():
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("profiles", help="list native device profiles")
     c = sub.add_parser("convert", help="run the native converter")
-    c.add_argument("sources", nargs="+", type=Path, help="image folders; nested CBZ/ZIP chapters supported by MAiC")
+    c.add_argument("sources", nargs="+", type=Path, help="image folders; nested CBZ/ZIP chapters supported by maic")
     c.add_argument("-o", "--output", type=Path,
                    help="alternate destination; default: each source folder's parent")
     c.add_argument("--replace", action="store_true",

@@ -55,6 +55,12 @@ def validate_convert_start_payload(data: dict[str, Any]):
         if not isinstance(src, str) or not src.strip():
             return False, f"sources[{idx}] must be a non-empty string"
 
+    contrast_refs = data.get("contrast_references", {})
+    if not isinstance(contrast_refs, dict) or any(
+        not isinstance(source, str) or not isinstance(rel, str) or not rel.strip()
+        for source, rel in contrast_refs.items()
+    ):
+        return False, "contrast_references must map sources to page names"
     per_source_crop = data.get("per_source_crop", {})
     if not isinstance(per_source_crop, dict):
         return False, "per_source_crop must be an object"

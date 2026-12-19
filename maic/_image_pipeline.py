@@ -1,4 +1,4 @@
-"""MAiC's own image passes, independent of KCC.
+"""maic's own image passes, independent of KCC.
 
 These used to live inside the KCC monkeypatch in ``kcc_patch.py``.  They never
 depended on KCC -- each is a walk over a directory of image files, opening them
@@ -24,7 +24,7 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tiff"}
 # paths disagree about which pages are spreads.
 # KCC's AUTO_CROP_THRESHOLD, 0.015, is deliberately not among them: it decides
 # nothing about spreads, only whether a page close to the device's shape is
-# centre-cropped to it, and MAiC shrinks such a page instead of cutting the
+# centre-cropped to it, and maic shrinks such a page instead of cutting the
 # preserved margin off it.  See resize_to_device.
 # Below this a landscape page is just a wide page, not a facing spread.
 SPREAD_MIN_RATIO = 1.16
@@ -116,7 +116,7 @@ def repack_jpeg(data, log_fn=None):
 
 
 def save_jpeg(image, target, quality):
-    """MAiC's JPEG encoder, for both the KCC path and the native KFX path.
+    """maic's JPEG encoder, for both the KCC path and the native KFX path.
 
     Two details matter and are easy to lose in a re-implementation:
     transparency is composited onto white rather than dropped, and the encoder
@@ -155,7 +155,7 @@ def device_canvas(profile, hq=False):
     """Screen size for a device profile name -- ``"KPW12"`` -> ``(1272, 1696)``.
 
     Resolved through KCC's own profile table so the native path targets exactly
-    the screen the UI's device picker means, including MAiC's own KPW12 entry,
+    the screen the UI's device picker means, including maic's own KPW12 entry,
     which is injected into that table rather than shipped with KCC.
 
     Without KCC the short table in :mod:`maic._device_profiles` answers
@@ -265,11 +265,38 @@ def _has_white_paper_edge(image):
     return any(edge.getextrema()[0] == 255 for edge in edges)
 
 
+def _paper_cap_with_thin_rules(image):
+    """Recognize real paper even when a narrow frame rule reaches its edge."""
+    import numpy as np
+
+    width, height = image.size
+    if width < 100 or height < 150:
+        return False
+    depth, shoulder = round(height * .06), round(height * .12)
+    lane = max(3, round(width * .018))
+    gray = image.convert("L")
+    for start, stop, outside_y0, outside_y1 in (
+        (0, depth, 0, shoulder), (height - depth, height, height - shoulder, height),
+    ):
+        cap = np.asarray(gray.crop((0, start, width, stop))) >= 242
+        # The nonpaper pixels need to fit inside thin, stationary rules,
+        # not a drawing whose stated average merely happens to be light.
+        if float(np.min(cap.mean(axis=1))) < .98:
+            continue
+        if float(np.mean(np.any(~cap, axis=0))) > .02:
+            continue
+        sides = (gray.crop((0, outside_y0, lane, outside_y1)),
+                 gray.crop((width - lane, outside_y0, width, outside_y1)))
+        if all(float(np.mean(np.asarray(part) >= 242)) >= .995 for part in sides):
+            return True
+    return False
+
+
 def detect_fill(image, explicit="none"):
     """"white" or "black" -- which colour a page's margins should be.
 
-    KCC's ``fillCheck``, reached through the copy MAiC already keeps for crop
-    previews so the two stay in step, with one rule of MAiC's own on top: a
+    KCC's ``fillCheck``, reached through the copy maic already keeps for crop
+    previews so the two stay in step, with one rule of maic's own on top: a
     page that still has one entirely white edge pads white, whatever the rest
     of it looks like.  Art bleeding off the other three sides drags KCC's
     vote to black, and a black bar butted against the surviving paper margin
@@ -282,6 +309,8 @@ def detect_fill(image, explicit="none"):
     if requested in {"white", "black"}:
         return requested
     if _has_white_paper_edge(image):
+        return "white"
+    if _paper_cap_with_thin_rules(image) and not has_gradient_background(image):
         return "white"
     if _shared_dark_color_background(image) is not None:
         return "black"
@@ -315,7 +344,7 @@ def _padding_centering(image, canvas, fill):
     """Keep a full-bleed vertical edge against the same canvas edge.
 
     ``ImageOps.pad`` centres the contained image by default.  That is right
-    when both ends carry paper, but wrong when MAiC has found paper only at one
+    when both ends carry paper, but wrong when maic has found paper only at one
     end: half of the compensating margin is then inserted against artwork that
     already runs cleanly to the opposite edge.  A nearly solid fill-coloured
     band is treated as paper/background; when only one of the horizontal edges
@@ -352,6 +381,32 @@ def _padding_centering(image, canvas, fill):
     return 0.5, 0.5
 
 
+def _snap_thin_side_padding(fitted, canvas_width, offset, *, exposed=None):
+    """Keep an exposed frame flush rather than add a sub-0.8% hairline."""
+    spare = canvas_width - fitted.width
+    if not 0 < offset < spare:
+        return offset
+    thin = [side for side, width in enumerate((offset, spare - offset))
+            if width * 1000 < canvas_width * 8]
+    if not thin:
+        return offset
+    if exposed is None:
+        gray = fitted.convert("L")
+        band = min(8, max(2, fitted.width // 200))
+        def field_score(x):
+            hist = gray.crop((x, 0, x + band, gray.height)).histogram()
+            return max(sum(hist[:24]), sum(hist[232:])) / (gray.height * band)
+        left, right = field_score(0), field_score(gray.width - band)
+        # One physical edge must look like paper/background; ordinary
+        # symmetric pages and ambiguous full-bleed art keep their layout.
+        if max(left, right) < .93 or abs(left - right) < .20:
+            return offset
+        exposed = 0 if left < right else 1
+    if exposed not in thin:
+        return offset
+    return 0 if exposed == 0 else spare
+
+
 def _dark_pixel_ratio(edge, threshold=128):
     """Fraction of an edge/band that belongs to a black background field."""
     histogram = edge.convert("L").histogram()
@@ -371,9 +426,86 @@ def _corner_mean(gray, *, left, top):
     return sum(value * amount for value, amount in enumerate(histogram)) / float(count)
 
 
+def _gradient_band_has_artwork(source, side, depth):
+    """Look for strokes hidden by the coarse gradient profile."""
+    from . import models
+
+    models._ensure_imports()
+    np, cv2 = models.np, models.cv2
+    height = source.height
+    # Stay clear of the panel just inside the estimated field boundary.
+    width = min(depth, max(4, round(min(depth * .8, height * .034))))
+    if width < 4 or height < 80:
+        return False
+    x = 0 if side == "left" else source.width - depth
+    strip = source.crop((x, 0, x + depth, height)).convert("L")
+    # Stop at the paper gap used by the renderer for a completed fade.
+    end = _completed_gradient_paper_tail(strip)
+    gray = np.asarray(strip, dtype=np.float32)[:end]
+    if side == "right":
+        gray = gray[:, ::-1]
+    # Suppress print dots at a much finer scale than the gradient detector.
+    gray = cv2.GaussianBlur(gray[:, :width], (0, 0), max(.9, height * .001))
+
+    # A panel can average into a ramp on the coarse detection copy. Check
+    # the actual donor at an intermediate scale too. Ignore slow changes
+    # and frame rules that start or end on clean paper.
+    profile = cv2.GaussianBlur(gray[:, :max(4, round(.013 * height))].mean(axis=1),
+                               (1, 0), max(1., height * .003)).ravel()
+    direction = 1 if profile[-1] >= profile[0] else -1
+    backward = -direction * np.diff(profile)
+    bounds = np.flatnonzero(np.diff(np.r_[False, backward > 0, False]))
+    if bounds.size >= 4:
+        start, stop = bounds[::2], bounds[1::2]
+        dips = direction * (profile[start] - profile[stop])
+        dips = dips[((stop - start) <= .03 * height) & (dips > 8)
+                    & (np.maximum(profile[start], profile[stop]) < 248)]
+        # Small fluctuations accumulate on grainy paper. Allow one strong
+        # reversal for a single panel border across a real gradient.
+        if dips.size >= 2 and dips.max() > 20 and dips.sum() - dips.max() > 36:
+            return True
+
+    # Long vertical outlines can be monotone in every column. Look for a
+    # persistent contrast across the outer part of the donor strip itself.
+    outer = gray[:, :max(4, round(width * .5))]
+    contrast = np.ptp(outer, axis=1)
+    if np.count_nonzero(contrast > 72) >= .06 * height or np.count_nonzero(contrast > 150) >= .01 * height:
+        return True
+
+    # A stroke departs from the local tone and returns to it. Measure both
+    # polarities against nearby rows above AND below each pixel. A one-way
+    # transition, even a steep diagonal, cannot produce such a peak or dip.
+    span = max(3, round(height * .012))
+    kernel = np.ones((span, 1), dtype=np.uint8)
+
+    def peaks(values):
+        above = cv2.erode(values, kernel, anchor=(0, span - 1))
+        below = cv2.erode(values, kernel, anchor=(0, 0))
+        return values - np.maximum(above, below)
+
+    strokes = np.maximum(peaks(gray), peaks(-gray)) > 70
+    if not np.any(strokes):
+        return False
+    stats = cv2.connectedComponentsWithStats(strokes.astype(np.uint8))[2]
+    # Ignore isolated dots and thin horizontal panel rules.
+    return any(x <= width * .65 and w >= width * .25 and h >= max(6, height * .009)
+               for x, _, w, h, _ in stats[1:])
+
+
+def _safe_gradient_depth(image, side, depth, paired):
+    """Avoid sampling artwork inside a field confirmed at both edges."""
+    if not depth or not _gradient_band_has_artwork(image, side, depth):
+        return depth
+    if paired:
+        narrow = max(4, round(image.height * .007))
+        if narrow < depth and not _gradient_band_has_artwork(image, side, narrow):
+            return narrow
+    return 0
+
+
 def _padding_gradient_side_depths(
     image, minimum_delta=160.0, maximum_step_ratio=0.04, minimum_support_ratio=0.05,
-    maximum_backtrack_ratio=0.35,
+    maximum_backtrack_ratio=0.35, *, source=None, rejected_art=None,
 ):
     """Find textured side fields that are safe to extend, but not to crop.
 
@@ -562,10 +694,22 @@ def _padding_gradient_side_depths(
         return depth
 
     horizontal_scale = source_width / float(analysis.width)
-    return {
+    depths = {
         "left": max(0, int(math.floor(scan(gray.T, "left") * horizontal_scale))),
         "right": max(0, int(math.floor(scan(gray.T[::-1], "right") * horizontal_scale))),
     }
+    # When both edges independently show the same fade, an outline farther
+    # inside one side need not cost us both fields. Only borrow the clean
+    # outside strip in that case. Never copy pixels from the rejected band.
+    paired = all(depths.values()) and models.np.percentile(
+        models.np.abs(gray[:, :4].mean(axis=1) - gray[:, -4:].mean(axis=1)), 90
+    ) <= 22
+    original = image if source is None else source
+    for side, depth in depths.items():
+        depths[side] = _safe_gradient_depth(original, side, depth, paired)
+        if depth and not depths[side] and rejected_art is not None:
+            rejected_art.add(side)
+    return depths
 
 
 def _hard_field_side_transitions(image):
@@ -781,6 +925,72 @@ def _hard_field_side_transitions(image):
     return None
 
 
+def _bounded_dark_side_fields(image):
+    """Recognize a white/black/white page background on both physical edges.
+
+    Unlike the one-boundary fallbacks, this preserves each edge's start and
+    end separately. Require two sharp transitions and clean, broad shoulders
+    on both sides so that neither panel art nor a scanner stripe is extended.
+    """
+    import numpy as np
+
+    width, height = image.size
+    if width < 80 or height < 120:
+        return None
+    depth = max(6, min(20, round(width * .014)))
+    gray = image.convert("L")
+    plans = {}
+    for side, x in (("left", 0), ("right", width - depth)):
+        patch = np.asarray(gray.crop((x, 0, x + depth, height)))
+        profile = np.median(patch, axis=1)
+        transitions = np.flatnonzero(np.diff(profile < 128)) + 1
+        if len(transitions) != 2 or profile[0] < 232:
+            return None
+        start, end = map(int, transitions)
+        feather = max(2, round(height * .003))
+        cap = max(10, round(height * .08))
+        if min(start, height - end) < cap or end - start < height * .3:
+            return None
+        checks = (patch[:start-feather] >= 232, patch[start+feather:end-feather] <= 24,
+                  patch[end+feather:] >= 232)
+        if any(not a.size or np.min(np.mean(a, axis=0)) < .98 for a in checks):
+            return None
+        near = np.median(patch[:, :3] if side == "left" else patch[:, -3:], axis=1)
+        e = np.flatnonzero(np.diff(near < 128)) + 1
+        if len(e) != 2 or np.max(np.abs(e - transitions)) > feather:
+            return None
+        rgb = np.asarray(image.crop((x, start+feather, x+depth, end-feather)).convert("RGB"))
+        samples = rgb[np.max(rgb, axis=2) <= 24]
+        if not samples.size:
+            return None
+        plans[side] = (int(e[0]), int(e[1]), _as_page_color(image, np.median(samples, axis=0)))
+    if any(abs(plans["left"][i] - plans["right"][i]) > height * .035 for i in (0, 1)):
+        return None
+    return plans
+
+
+def _paste_bounded_dark_side_fields(padded, fitted, image, fields, offset):
+    """Only paint the padding; do not clean or move pixels inside the page."""
+    import numpy as np
+
+    for side, x0, x1, band in (("left", 0, offset, 0),
+                              ("right", offset+fitted.width, padded.width, fitted.width-3)):
+        if x0 >= x1:
+            continue
+        start, end, dark = fields[side]
+        scale = fitted.height / image.height
+        start, end = round(start * scale), round(end * scale)
+        radius = max(3, round(5 * scale))
+        padded.paste("white", (x0, 0, x1, fitted.height))
+        padded.paste(dark, (x0, start, x1, end))
+        for boundary in (start, end):
+            a, b = max(0, boundary-radius), min(fitted.height, boundary+radius+1)
+            patch = fitted.crop((band, a, band+3, b)).convert("RGB")
+            for y, color in enumerate(np.median(np.asarray(patch), axis=1), a):
+                padded.paste(_as_page_color(fitted, color), (x0, y, x1, y+1))
+    padded.info["maic_solid_padding"] = True
+
+
 def _hard_field_boundaries(image, side, expected, radius, top_white):
     """Continue a short antialiased transition and locate safe white cleanup.
 
@@ -826,6 +1036,53 @@ def _hard_field_boundaries(image, side, expected, radius, top_white):
         for rgb in rgb_rows
     ]
     return y0 + start, boundaries[1], colors
+
+
+def _clean_hard_field_white_seam(image, side, split, top_white):
+    """Remove a faint scan fringe only beside a verified blank white field.
+
+    Require nearly the whole region to have white interior paper and a faint
+    outer fringe. Artwork, darker outlines and nonwhite interiors are retained.
+    Transition rows retain their resampling antialiasing.
+    """
+    import numpy as np
+
+    depth = max(2, min(6, round(image.width * 0.003)))
+    if split is None:
+        # A ragged field can have several false starts of white paper.
+        # Start below the last dark tooth, including antialiasing.
+        x = 0 if side == "left" else image.width - 2 * depth
+        strip = np.asarray(image.crop((x, 0, x + 2 * depth, image.height)).convert("L"))
+        ink = np.flatnonzero(strip.min(axis=1) < 192)
+        if not ink.size or ink[-1] > image.height * .94:
+            return
+        split = int(ink[-1]) + 1
+    y0, y1 = (0, split) if top_white else (split, image.height)
+    x0 = 0 if side == "left" else image.width - 2 * depth
+    band = image.crop((x0, y0, x0 + 2 * depth, y1)).convert("RGB")
+    values = np.asarray(band)
+    edge, interior = (
+        (values[:, :depth], values[:, depth:]) if side == "left"
+        else (values[:, depth:], values[:, :depth])
+    )
+    white_rows = np.all(interior >= 254, axis=(1, 2))
+    faint_rows = np.all(edge >= 240, axis=(1, 2))
+    fringe_rows = np.any(edge < 254, axis=(1, 2))
+    if (
+        float(np.mean(white_rows)) < 0.98
+        or float(np.mean(faint_rows)) < 0.98
+        or float(np.mean(fringe_rows & white_rows & faint_rows)) < 0.75
+    ):
+        return
+    # Only the narrow outer strip changes, and only on confirmed paper rows.
+    edge_x0 = 0 if side == "left" else image.width - depth
+    strip = image.crop((edge_x0, y0, edge_x0 + depth, y1))
+    from PIL import Image
+
+    mask = Image.fromarray(((white_rows & faint_rows) * 255).astype(np.uint8)[:, None])
+    mask = mask.resize(strip.size, Image.Resampling.NEAREST)
+    strip.paste("white", (0, 0, strip.width, strip.height), mask)
+    image.paste(strip, (edge_x0, y0))
 
 
 def _hard_field_texture(image, side, expected):
@@ -889,44 +1146,6 @@ def _paste_hard_field_texture(padded, fitted, strips, expected):
     return True
 
 
-def _clean_hard_field_white_seam(image, side, split, top_white):
-    """Remove a faint scan fringe only beside a verified blank white field.
-
-    Require nearly the whole region to have white interior paper and a faint
-    outer fringe. Artwork, darker outlines and nonwhite interiors are retained.
-    Transition rows retain their resampling antialiasing.
-    """
-    import numpy as np
-
-    depth = max(2, min(6, round(image.width * 0.003)))
-    y0, y1 = (0, split) if top_white else (split, image.height)
-    x0 = 0 if side == "left" else image.width - 2 * depth
-    band = image.crop((x0, y0, x0 + 2 * depth, y1)).convert("RGB")
-    values = np.asarray(band)
-    edge, interior = (
-        (values[:, :depth], values[:, depth:]) if side == "left"
-        else (values[:, depth:], values[:, :depth])
-    )
-    white_rows = np.all(interior >= 254, axis=(1, 2))
-    faint_rows = np.all(edge >= 240, axis=(1, 2))
-    fringe_rows = np.any(edge < 254, axis=(1, 2))
-    if (
-        float(np.mean(white_rows)) < 0.98
-        or float(np.mean(faint_rows)) < 0.98
-        or float(np.mean(fringe_rows & white_rows & faint_rows)) < 0.75
-    ):
-        return
-    # Only the narrow outer strip changes, and only on confirmed paper rows.
-    edge_x0 = 0 if side == "left" else image.width - depth
-    strip = image.crop((edge_x0, y0, edge_x0 + depth, y1))
-    from PIL import Image
-
-    mask = Image.fromarray(((white_rows & faint_rows) * 255).astype(np.uint8)[:, None])
-    mask = mask.resize(strip.size, Image.Resampling.NEAREST)
-    strip.paste("white", (0, 0, strip.width, strip.height), mask)
-    image.paste(strip, (edge_x0, y0))
-
-
 def _horizontal_padding_plan(image, fill):
     """Choose side colours and retain any verified gradient-field capacity.
 
@@ -945,7 +1164,15 @@ def _horizontal_padding_plan(image, fill):
     from .autonomous import _horizontal_gradient_edge_depths, _vertical_gradient_side_depths
 
     crop_gradients = _vertical_gradient_side_depths(image)
-    padding_gradients = _padding_gradient_side_depths(image)
+    rejected_art = set()
+    padding_gradients = _padding_gradient_side_depths(image, rejected_art=rejected_art)
+    # Crop capacity may include an interior contour. It must not override a
+    # narrower clean donor or restore a field rejected by the ink check.
+    paired = all(crop_gradients.values())
+    for side, depth in crop_gradients.items():
+        crop_gradients[side] = _safe_gradient_depth(image, side, depth, paired)
+        if depth and not crop_gradients[side]:
+            rejected_art.add(side)
     vertical_gradients = {
         side: crop_gradients.get(side, 0) or padding_gradients.get(side, 0)
         for side in ("left", "right")
@@ -968,6 +1195,10 @@ def _horizontal_padding_plan(image, fill):
     right_dark = _dark_pixel_ratio(right_edge) >= 0.5
 
     if not any(horizontal_gradients.values()) and not any(vertical_gradients.values()):
+        # On illustrated covers a dark drawing may win the global vote.
+        # Keep black only where an edge actually carries a black field.
+        if rejected_art and max(_dark_pixel_ratio(edge, 32) for edge in (left_edge, right_edge)) < .5:
+            return ("white", "white"), vertical_gradients
         # A dark sky above light full-bleed artwork is not a black page field.
         # Only confirmed fields may override paper beside two light sides;
         # leave the drawing intact instead of extending it or its corner vote.
@@ -1219,7 +1450,17 @@ def _black_page_gutter_background(image):
         if any(_vertical_gradient_side_depths(image).values()) or any(_padding_gradient_side_depths(image).values()):
             return None
         edge_pixels = np.concatenate((rgb[labels[:, 0] == label, 0], rgb[labels[:, -1] == label, -1]))
-        return _as_page_color(image, np.median(edge_pixels, axis=0))
+        shade = np.median(edge_pixels, axis=0)
+        # The outermost scan column can be brighter than the actual gutter
+        # (Chainsaw Man v2 ch13 p5). Check a deep, unbroken black band just
+        # inside an edge owned by this same gutter before keeping weak gray.
+        if 8 < np.max(shade) <= 24 and np.ptp(shade) <= 3:
+            band = max(8, round(min(width, height) * 0.01))
+            for col, strip in ((0, rgb[:, 1:band]), (-1, rgb[:, -band:-1])):
+                if (float(np.mean(labels[:, col] == label)) >= 0.60
+                        and float(np.mean(strip.max(axis=2) <= 4)) >= 0.98):
+                    return _as_page_color(image, (0, 0, 0))
+        return _as_page_color(image, shade)
     return None
 
 
@@ -1272,12 +1513,33 @@ def cropped_page_background(source, cropped):
     """
     source = source.convert("RGB")
     background = _shared_page_background(source)
+    if background is not None and cropped.width == source.width and cropped.height < source.height:
+        # A top/bottom crop can leave both screened margins intact. Only
+        # withdraw the automatic solid vote, never an explicit margin color.
+        from ._screened_margins import paired_screen
+
+        if paired_screen(cropped) is not None:
+            return None
     # A black scan border around white paper is not an inter-panel field.
     # Keep established grey/coloured page backgrounds when all their field
     # was removed, but do not let the solid-side fallback repaint real paper.
     if (background is not None and max(background) <= 24 and _paper_edges(cropped)
             and _black_page_gutter_background(source) is None):
         return None
+    if (background is not None and 8 < max(background) <= 24
+            and max(background) - min(background) <= 3):
+        import numpy as np
+
+        # A grey artwork sample must not overrule solid black on two
+        # perpendicular physical edges and a black post-crop field.
+        arr = np.asarray(source); h, w = arr.shape[:2]
+        band = max(8, round(min(w, h) * .01))
+        black = lambda strip: np.mean(strip.max(axis=2) <= 8) >= .98
+        if ((black(arr[:, 3:band]) or black(arr[:, -band:-3]))
+                and (black(arr[3:band]) or black(arr[-band:-3]))):
+            post_crop = _shared_page_background(cropped.convert("RGB"))
+            if post_crop is not None and max(post_crop) <= 6:
+                return (0, 0, 0)
     return background
 
 
@@ -1428,6 +1690,36 @@ def _interrupted_page_fields(image):
     return []
 
 
+def _one_sided_texture_cannot_continue(image, fields):
+    """Reject borrowing flat gray from the other side across a visible seam.
+
+    A single clean side does not authorize painting that same shade on an
+    independently shaded side that is also interrupted by full-bleed ink.
+    """
+    import numpy as np
+
+    if len(fields) != 1 or image.height < 64:
+        return False
+    rgb = image.convert("RGB")
+    small = rgb.copy()
+    small.thumbnail((100, 100))
+    if np.mean(np.ptp(np.asarray(small), axis=2) > 16) > .02:
+        return False
+    side, shade = fields[0]
+    lane = max(4, round(rgb.width * .012))
+    # Sample the side that has no approved texture donor of its own.
+    strip = np.asarray(rgb.crop(
+        (0, 0, lane, rgb.height) if side == "right" else
+        (rgb.width - lane, 0, rgb.width, rgb.height)
+    ), dtype=np.int16)
+    levels = np.asarray([np.median(part, axis=(0, 1)) for part in np.array_split(strip, 32)])
+    delta = np.max(np.abs(levels - shade), axis=1)
+    # Require sustained disagreement in the otherwise gray portion *and*
+    # a separate run of far darker art. A few faint lines alone do not veto.
+    return bool(np.mean((delta >= 7) & (delta < 35)) >= .30
+                and np.mean(np.max(shade - levels, axis=1) >= 35) >= .125)
+
+
 def _textured_page_field_extension(image, side, width, background, fields, pool_edges=False, match_seam=True, output_height=None):
     """Quilt clean patches of a verified grey field into the added margin.
 
@@ -1571,9 +1863,9 @@ def _field_without_edge_ink(field, direction, columns, tolerance=16.0):
     leaves behind the blur is not, so a row survives only where the column
     beside it agrees.
 
-    Surviving rows are refilled by reflecting the nearer shoulder back over
-    the run and returning it to the field's own slope, which keeps the dot
-    phase and the local tone that substituting a smoothed profile loses.
+    Surviving rows are refilled from a clean shoulder in scan order.
+    Returning the sample to the field's own slope preserves local tone
+    without reversing the screentone.
     Unlike the smoothed branch nothing is dissolved across the seam: the
     margin carries the page's field, and the artwork ends where the page does.
     """
@@ -1681,17 +1973,23 @@ def _field_without_edge_ink(field, direction, columns, tolerance=16.0):
             while end < height and ink[end]:
                 end += 1
             above, below = start - 1, end
+            while above >= 0 and not ink[above]:
+                above -= 1
+            while below < height and not ink[below]:
+                below += 1
+            before, after = start - above - 1, below - end
+            run = end - start
+            if before >= min(run, after) and before:
+                count = min(before, run)
+                anchor = start - count
+            elif after:
+                count = min(after, run)
+                anchor = end
+            else:
+                start = end
+                continue
             for y in range(start, end):
-                if above >= 0 and (below >= height or y - above <= below - y):
-                    source = above - (y - above)
-                    if source < 0 or ink[source]:
-                        source = above
-                elif below < height:
-                    source = below + (below - y)
-                    if source >= height or ink[source]:
-                        source = below
-                else:
-                    continue
+                source = anchor + (y - start) % count
                 offset = int(round(background[y] - background[source]))
                 pixel = field.getpixel((x, source))
                 healed.putpixel(
@@ -1751,10 +2049,9 @@ def _completed_gradient_paper_tail(field):
     for group in groups:
         if group.size < minimum_run or group[0] < height * 0.10:
             continue
-        # Thin rules and scan specks already have their own cleanup. This
-        # requires a broad drawing after a real paper gap, such as the egg
-        # touching the edge below the gradient on Berserk v21 ch173 p160.
-        if np.count_nonzero(row_levels[int(group[-1]) + 1:] < 232) < minimum_run:
+        # A few thin contours after a long gap also belong to the drawing.
+        # Keep ignoring isolated rules and scan specks.
+        if np.count_nonzero(row_levels[int(group[-1]) + 1:] < 232) < max(3, round(height * .01)):
             continue
         return int(group[0])
     return None
@@ -2002,6 +2299,15 @@ def _gradient_side_extension(
                         for y in active_rows
                     ) / len(active_rows)
                     textured = active_detail >= 4.0
+            if not textured and slope_override is not None and detail_mean >= 3.0:
+                # A resampled dot can span multiple pixels. Require detail
+                # throughout the shared transition, not one stray ink line.
+                import numpy as np
+
+                grain = ImageChops.difference(
+                    transition, transition.filter(ImageFilter.GaussianBlur(max(1, height / 1200)))
+                )
+                textured = np.median(np.asarray(grain).mean(axis=1)) >= 4.0
 
             # A frame rule is coherent across the whole side field, unlike a
             # screentone dot pattern. Exclude such rows before sampling the
@@ -2217,8 +2523,7 @@ def _gradient_side_extension(
             for distance in range(seam_span):
                 output_x = distance if side == "right" else extension_width - 1 - distance
                 boundary = depth - 1 + round(edge_offset) if side == "right" else round(edge_offset)
-                source_x = boundary - distance if side == "right" else boundary + distance
-                source_x = max(0, min(depth - guard - 1 if side == "left" else depth - 1, source_x))
+                source_x = max(0, min(depth - guard - 1 if side == "left" else depth - 1, boundary))
                 for y in range(height):
                     if not textured:
                         weight = distance / max(1, seam_span - 1)
@@ -2237,7 +2542,7 @@ def _gradient_side_extension(
             return finish_extension()
 
         patch_start = None
-        if textured and slope_override is not None and extension_width < depth:
+        if textured and extension_width < depth:
             # Continue the sampled texture in its original left-to-right
             # direction.  Mirroring the edge makes the first column equal but
             # reverses the dot phase immediately afterwards, which exposes a
@@ -2289,7 +2594,6 @@ def _gradient_side_extension(
                         best_score = score
                         patch_start = candidate_start
 
-        period = max(1, depth * 2 - 2)
         for output_x in range(extension_width):
             target_x = output_x - extension_width if side == "left" else width + output_x
             shift = int(round(slope * (target_x - reference_x)))
@@ -2302,25 +2606,13 @@ def _gradient_side_extension(
             column.paste(profile, (0, shift))
 
             if textured:
-                # Reflect the real field outwards from the physical edge.  In
-                # particular, the column touching the page must reuse the
-                # page's own edge column; starting the reflected field at the
-                # outer canvas edge creates a visible phase jump at the seam.
                 distance_from_edge = (
                     extension_width - output_x if side == "left" else output_x + 1
                 )
-                if patch_start is not None:
-                    field_x = patch_start + output_x
-                    source_x = (
-                        field_x if side == "left" else width - depth + field_x
-                    )
-                else:
-                    phase = (distance_from_edge - 1) % period
-                    inward = phase if phase < depth else period - phase
-                    source_x = inward if side == "left" else width - 1 - inward
-                    field_x = (
-                        source_x if side == "left" else source_x - (width - depth)
-                    )
+                phase = output_x - extension_width if side == "left" else output_x
+                field_x = (patch_start + output_x if patch_start is not None
+                           else phase % depth)
+                source_x = field_x if side == "left" else width - depth + field_x
                 source_transition = (
                     edge_transition + slope * (source_x - reference_x)
                     if slope_override is not None
@@ -2342,59 +2634,6 @@ def _gradient_side_extension(
                         and row_is_background[source_y]
                     ):
                         source_value = gray_field.getpixel((field_x, source_y))
-                        if patch_start is not None and distance_from_edge <= min(
-                            8, extension_width
-                        ):
-                            # Quilt the forward patch into a short reflected
-                            # edge continuation.  Pixel selection (rather than
-                            # alpha blending) retains crisp screentone dots,
-                            # while the irregular boundary avoids both a hard
-                            # vertical join and a visible mirror axis.
-                            mirror_phase = (distance_from_edge - 1) % period
-                            mirror_inward = (
-                                mirror_phase
-                                if mirror_phase < depth
-                                else period - mirror_phase
-                            )
-                            mirror_source_x = (
-                                mirror_inward
-                                if side == "left"
-                                else width - 1 - mirror_inward
-                            )
-                            mirror_field_x = (
-                                mirror_source_x
-                                if side == "left"
-                                else mirror_source_x - (width - depth)
-                            )
-                            mirror_source_transition = (
-                                edge_transition
-                                + slope * (mirror_source_x - reference_x)
-                            )
-                            mirror_shift = int(
-                                round(target_transition - mirror_source_transition)
-                            )
-                            mirror_source_y = y - mirror_shift
-                            if (
-                                mirror_source_y in texture_source_row_set
-                                and row_is_background[mirror_source_y]
-                            ):
-                                seam_span = min(8, extension_width)
-                                forward_fraction = 0.5 + 0.5 * (
-                                    (distance_from_edge - 1)
-                                    / max(1.0, seam_span - 1.0)
-                                )
-                                selector = (
-                                    (
-                                        y * 1103515245
-                                        + output_x * 12345
-                                        + (0 if side == "left" else 2654435761)
-                                    )
-                                    & 0xFFFF
-                                ) / 65535.0
-                                if selector >= forward_fraction:
-                                    source_value = gray_field.getpixel(
-                                        (mirror_field_x, mirror_source_y)
-                                    )
                         # The transition has already been aligned by
                         # texture_shift, so copying the real pixel preserves
                         # both its stipple phase and its local tone.  Rebuilding
@@ -2446,22 +2685,13 @@ def _gradient_side_extension(
             extension.paste(column, (output_x, 0))
         return finish_extension()
 
-    period = max(1, depth * 2 - 2)
-    span = depth if extension_width > depth else min(depth, extension_width)
-    healed = _field_without_edge_ink(
-        field,
-        direction,
-        range(0, span) if side == "left" else range(depth - span, depth),
-    )
+    span = min(extension_width, depth)
+    columns = range(depth - span, depth) if side == "left" else range(span)
+    healed = _field_without_edge_ink(field, direction, columns)
     for output_x in range(extension_width):
-        # Both margins lay the field out in the page's own left-to-right
-        # order, so the screentone lattice leans the way the artist drew it.
-        # Counting from the page instead would mirror the dots on one side.
-        outward = output_x if side == "left" else extension_width - 1 - output_x
-        phase = outward % period
-        inward = phase if phase < depth else period - phase
-        field_x = inward if side == "left" else depth - 1 - inward
-        source_x = inward if side == "left" else width - 1 - inward
+        phase = output_x - extension_width if side == "left" else output_x
+        field_x = phase % depth
+        source_x = field_x if side == "left" else width - depth + field_x
         target_x = output_x - extension_width if side == "left" else width + output_x
         shift = int(round(slope * (target_x - source_x)))
         column = healed.crop((field_x, 0, field_x + 1, height))
@@ -2680,18 +2910,36 @@ def _has_dark_field_above_gradient(image, side):
     return bool(np.min(top) >= 64 and np.max(top - bottom) >= 32)
 
 
-def has_gradient_background(image):
+def has_gradient_background(image, *, rejected_art=None):
     """Whether the uncropped page has a verified field worth preserving."""
-    if any(_padding_gradient_side_depths(image).values()):
+    if any(_padding_gradient_side_depths(image, rejected_art=rejected_art).values()):
         return True
     for side in ("left", "right"):
         axis = _gradient_color_axis(image, side)
         support = 0.03 if _has_dark_field_above_gradient(image, side) else 0.05
         if axis is not None and _padding_gradient_side_depths(
             axis, maximum_step_ratio=0.08, minimum_support_ratio=support, maximum_backtrack_ratio=0.25,
+            source=image, rejected_art=rejected_art,
         ).get(side, 0):
             return True
     return False
+
+
+def manual_crop_background(source, cropped):
+    """Return the original fill and whether to retain a texture reference."""
+    background = cropped_page_background(source, cropped)
+    if background is not None:
+        return background, True
+    rejected = set()
+    if has_gradient_background(source, rejected_art=rejected):
+        return None, True
+    if rejected and _hard_field_side_transitions(source) is None:
+        # A small shift can give ink the majority at the new edge. Preserve
+        # the original paper decision without saving the drawing as texture.
+        colors, depths = _horizontal_padding_plan(source, detect_fill(source))
+        if colors == ("white", "white") and not any(depths.values()):
+            return (255, 255, 255), False
+    return None, False
 
 
 def _align_horizontal_dark_prefix(image, side, depth, extension, edge_offset=0.0):
@@ -2758,39 +3006,6 @@ def _align_horizontal_dark_prefix(image, side, depth, extension, edge_offset=0.0
     return fixed
 
 
-def _bleed_panel_padding_color(image, side):
-    """Keep a confirmed black field when a screened panel runs off one side."""
-    import numpy as np
-
-    rgb = image.convert("RGB")
-    w, h = rgb.size
-    if w < 80 or h < 120:
-        return None
-    band = max(8, min(32, round(w * .012)))
-    arr = np.asarray(rgb)
-    if side == "right":
-        arr = arr[:, ::-1]
-    edge = arr[:, :band]
-    # Only a genuinely solid opposite edge establishes the field. Mixed
-    # white/black pages and matching gradients on both sides stay dynamic.
-    opposite = arr[:, -max(3, round(band / 3)):]
-    if any(np.mean(part.max(axis=2) <= 24) < .98
-           for part in np.array_split(opposite, 8)):
-        return None
-    if np.mean(edge[:round(.66 * h)].max(axis=2) <= 24) < .99:
-        return None
-    if np.mean(edge[-round(.045 * h):].min(axis=2) >= 235) < .95:
-        return None
-    # The apparent fade is densely drawn, not merely a fine screen on a
-    # margin. Demand that contrast extend horizontally into the page too.
-    cue = arr[round(.75 * h):round(.90 * h), :2 * band].max(axis=2).astype(np.int16)
-    textured = np.abs(np.diff(cue, axis=1)) > 45
-    if min(float(textured[:, :band - 1].mean()),
-           float(textured[:, band:].mean())) < .26:
-        return None
-    return _as_page_color(image, np.median(opposite, axis=(0, 1)))
-
-
 def _black_gutter_panel_padding(fitted, canvas):
     """Fill past a clipped panel, using the inset lower frames as the anchor.
 
@@ -2844,13 +3059,85 @@ def _black_gutter_panel_padding(fitted, canvas):
         if len(bounds) != 5 or np.ptp(bounds,axis=0).max() > .012 * w:
             continue
         left, right = [int(v) for v in np.median(bounds,axis=0)]
-        if min(left, w-1-right) < band or (left if exposed == 0 else w-1-right) < 3 * band:
+        # A thin frame rule on the opposite edge does not establish an
+        # inset panel. Keep balanced padding in that case.
+        if min(left, w-1-right) < 2 * band or (left if exposed == 0 else w-1-right) < 3 * band:
             continue
         # Use only spare canvas width. Never crop artwork or rescale panels
         # to make the measured frame centre land in the middle.
         offset = min(canvas[0] - w, max(0, round((canvas[0]-1-left-right)/2)))
-        return offset, (left, right)
+        return _snap_thin_side_padding(fitted, canvas[0], offset, exposed=exposed), (left, right)
     return None
+
+
+def _diagonal_page_field(image):
+    """Measure a straight white-to-black background on only one outside edge.
+
+    A real field gives clean paper and ink for almost the entire height of
+    each sampled column, a single narrow transition and a common slope.
+    The opposite side must corroborate a broad solid black page surround;
+    this intentionally rejects isolated ink corners and screentone.
+    """
+    import numpy as np
+
+    w, h = image.size
+    if w < 350 or h < 500 or not .48 <= w / h <= .88:
+        return None
+    depth = max(18, min(90, round(w * .036)))
+    guard = max(4, round(h * .0025))
+    gray = image.convert("L")
+    left = np.asarray(gray.crop((0, 0, depth, h)))
+    right = np.asarray(gray.crop((w - depth, 0, w, h)))[:, ::-1]
+    positions = np.arange(2, depth, 2)
+    for name, ours, other in (("right", right, left), ("left", left, right)):
+        opposite = other[:, :max(5, depth // 3)]
+        if np.mean(opposite[:round(.22 * h)] <= 24) < .98 or np.mean(opposite <= 24) < .36:
+            continue
+        columns = ours[:, positions]
+        dark = columns < 128
+        splits = np.argmax(dark, axis=0)
+        if np.any((splits < .16 * h) | (splits > .78 * h)):
+            continue
+        if any(np.mean(c[:y - guard] >= 235) < .99 or np.mean(c[y + guard:] <= 24) < .99
+               for c, y in zip(columns.T, splits)):
+            continue
+        slope, boundary = np.polyfit(positions, splits, 1)
+        if not .25 <= -slope <= 1.65:
+            continue
+        residual = np.abs(splits - (slope * positions + boundary))
+        if np.max(residual) > max(2.0, .0012 * h):
+            continue
+        return name, float(-slope * w / h), float(boundary / h)
+    return None
+
+
+def _render_diagonal_page_field(image, canvas, method, fill, plan):
+    """Extend just the two flat tones at the original angle, outside the art."""
+    import numpy as np
+    from PIL import Image, ImageOps
+
+    fitted = ImageOps.contain(image, canvas, method=method)
+    spare = canvas[0] - fitted.width
+    if fitted.height != canvas[1] or not .012 * canvas[0] <= spare <= .18 * canvas[0]:
+        return None
+    center, _ = _padding_centering(image, canvas, fill)
+    x = _snap_thin_side_padding(fitted, canvas[0], int(spare * center))
+    X = x + fitted.width
+    side, slope, boundary = plan
+    start, stop = (X, canvas[0]) if side == "right" else (0, x)
+    if start == stop:
+        return None
+    padded = Image.new(fitted.mode, canvas, "black")
+    outward = np.arange(1, stop - start + 1, dtype=np.float32)
+    if side == "left":
+        outward = outward[::-1]
+    yy = np.arange(fitted.height, dtype=np.float32)[:, None]
+    threshold = fitted.height * boundary + outward * fitted.height / fitted.width * slope
+    field = np.clip((threshold - yy) * 255 + 127, 0, 255).astype(np.uint8)
+    padded.paste(Image.fromarray(field).convert(fitted.mode), (start, 0))
+    padded.paste(fitted, (x, 0))
+    padded.info["maic_content_box"] = (x, 0, X, fitted.height)
+    return padded
 
 
 def _pad_to_canvas(image, canvas, method, fill, edge_padding=False, background_hint=None, background_source=None):
@@ -2859,17 +3146,29 @@ def _pad_to_canvas(image, canvas, method, fill, edge_padding=False, background_h
     if not edge_padding:
         return _pad_to_canvas_base(image, canvas, method, fill, edge_padding, background_hint, background_source)
     fitted = ImageOps.contain(image, canvas, method=method)
+    if background_hint is None and background_source is None:
+        if fitted.width < canvas[0] and fitted.height == canvas[1]:
+            from ._screened_margins import has_rounded_screen_ends
+
+            if has_rounded_screen_ends(image):
+                return fitted
+        diagonal = _diagonal_page_field(image)
+        if diagonal is not None:
+            padded = _render_diagonal_page_field(image, canvas, method, fill, diagonal)
+            if padded is not None:
+                return padded
     if background_hint is None or _as_page_color(image, background_hint) in (0, (0, 0, 0)):
         anchor = _black_gutter_panel_padding(fitted, canvas)
         if anchor is not None:
             padded = Image.new(fitted.mode, canvas, "black")
             padded.paste(fitted, (anchor[0], 0))
+            padded.info["maic_content_box"] = (anchor[0], 0, anchor[0] + fitted.width, fitted.height)
             return padded
     padded = _pad_to_canvas_base(image, canvas, method, fill, edge_padding, background_hint, background_source)
-    if fitted.width >= canvas[0] or fitted.height != canvas[1]:
+    if (padded.info.get("maic_solid_padding") or padded.info.get("maic_paired_gradient")
+            or fitted.width >= canvas[0] or fitted.height != canvas[1]):
         return padded
-    center_x, _ = _padding_centering(image, canvas, fill)
-    offset = int((canvas[0] - fitted.width) * center_x)
+    offset = padded.info["maic_content_box"][0]
     analysis_source = image
     gradient_reference = fitted
     if background_source is not None:
@@ -2908,6 +3207,7 @@ def _pad_to_canvas(image, canvas, method, fill, edge_padding=False, background_h
                  else _padding_gradient_side_depths(
                      axis, maximum_step_ratio=0.08, minimum_support_ratio=support,
                      maximum_backtrack_ratio=0.25 if normalized_axis else 0.35,
+                     source=analysis_source,
                  ).get(side, 0))
         if not depth:
             continue
@@ -2950,6 +3250,460 @@ def _pad_to_canvas(image, canvas, method, fill, edge_padding=False, background_h
     return padded
 
 
+def _bleed_panel_padding_color(image, side):
+    """Keep a confirmed black field when a screened panel runs off one side."""
+    import numpy as np
+
+    rgb = image.convert("RGB")
+    w, h = rgb.size
+    if w < 80 or h < 120:
+        return None
+    band = max(8, min(32, round(w * .012)))
+    arr = np.asarray(rgb)
+    if side == "right":
+        arr = arr[:, ::-1]
+    edge = arr[:, :band]
+    # Only a genuinely solid opposite edge establishes the field. Mixed
+    # white/black pages and matching gradients on both sides stay dynamic.
+    opposite = arr[:, -max(3, round(band / 3)):]
+    if any(np.mean(part.max(axis=2) <= 24) < .98
+           for part in np.array_split(opposite, 8)):
+        return None
+    # A full-bleed panel can also start well above the bottom third. Its
+    # flat top rule spans far into the page, followed by drawing in the
+    # side strip. Require both cues; a plain two-tone field is not artwork.
+    gray = edge.max(axis=2).astype(np.int16)
+    span = max(3, round(.004 * h))
+    rows = np.median(gray, axis=1)
+    smooth = np.convolve(rows, np.full(span, 1. / span), mode="valid")
+    start, stop = round(.15 * h), round(.66 * h)
+    for y in np.flatnonzero(smooth[start + span:stop + span] - smooth[start:stop] >= 100) + start:
+        if np.mean(gray[:y - span] <= 24) < .98:
+            continue
+        if np.mean(gray[y + 2 * span:y + 5 * span] >= 125) < .88:
+            continue
+        ruler = arr[y - span:y + 2 * span, :round(.20 * w)].max(axis=2)
+        step = ruler[-span:].mean(axis=0) - ruler[:span].mean(axis=0)
+        if np.mean(step >= 120) < .90:
+            continue
+        art = arr[y + 5 * span:, :2 * band].max(axis=2).astype(np.int16)
+        # Compare columns rather than rows: a horizontal tone transition
+        # can change intensity from row to row but does not contain ink here.
+        contrast = np.abs(np.diff(art, axis=1)) > 32
+        if min(contrast[:, :band - 1].mean(), contrast[:, band:].mean()) >= .025:
+            return _as_page_color(image, np.median(opposite, axis=(0, 1)))
+
+    if np.mean(edge[:round(.66 * h)].max(axis=2) <= 24) < .99:
+        return None
+    # A short, abrupt panel boundary can look like a ramp after the
+    # low-resolution gradient analysis. Read the actual pixels in the outer
+    # lane first: a broad jump out of black belongs to the lower artwork,
+    # not to a field that should continue past the physical page edge.
+    gray = edge.max(axis=2).astype(np.float32)
+    rows = np.median(gray, axis=1)
+    span = max(3, round(.004 * h))
+    kernel = np.full(span, 1. / span)
+    smooth = np.convolve(rows, kernel, mode="valid")
+    start = round(.66 * h)
+    for y in np.flatnonzero(smooth[start + span:] - smooth[start:-span] >= 100) + start:
+        if np.mean(gray[y - 3 * span:y] <= 24) < .90:
+            continue
+        if np.mean(gray[y + 2 * span:y + 5 * span] >= 125) < .80:
+            continue
+        return _as_page_color(image, np.median(opposite, axis=(0, 1)))
+    if np.mean(edge[-round(.045 * h):].min(axis=2) >= 235) < .95:
+        return None
+    # The apparent fade is densely drawn, not merely a fine screen on a
+    # margin. Demand that contrast extend horizontally into the page too.
+    cue = arr[round(.75 * h):round(.90 * h), :2 * band].max(axis=2).astype(np.int16)
+    textured = np.abs(np.diff(cue, axis=1)) > 45
+    if min(float(textured[:, :band - 1].mean()),
+           float(textured[:, band:].mean())) < .26:
+        return None
+    return _as_page_color(image, np.median(opposite, axis=(0, 1)))
+
+
+def _dark_field_scan_fringe(image, side):
+    """Recognize a one-pixel bright scan fringe, not an inked frame rule."""
+    import numpy as np
+
+    if image.width < 160 or image.height < 240:
+        return False
+    rgb = np.asarray(image.convert("RGB"))
+    lane = rgb[:, :13] if side == "left" else rgb[:, -13:][:, ::-1]
+    near = lane[:, 2:].astype(np.int16)
+    field = np.median(near, axis=(0, 1))
+    if max(field) > 24 or max(field) - min(field) > 7:
+        return False
+    local = np.median(near, axis=1)
+    if np.mean(np.max(np.abs(local - field), axis=1) <= 5) < .96:
+        return False
+    if np.mean(np.max(np.abs(lane[:, 1].astype(np.int16) - local), axis=1) <= 7) < .92:
+        return False
+    edge = lane[:, 0].astype(np.int16)
+    return (
+        max(np.median(edge, axis=0)) <= 55
+        and np.mean(np.min(edge - local, axis=1) >= 10) >= .93
+    )
+
+
+def _match_narrow_paired_background_fields(image, left_width, right_width):
+    """Continue the tonal level at each seam of a verified narrow paired fade."""
+    import numpy as np
+    from PIL import Image
+
+    if (min(left_width, right_width) < 3
+            or max(left_width, right_width) > image.width * .021
+            or image.height < 500):
+        return None
+    data = np.asarray(image.convert("RGB"), dtype=np.int16)
+    strips = (data[:, :8], data[:, -8:])
+    if any(np.mean(np.ptp(s, axis=2) > 10) > .01 for s in strips):
+        return None
+    levels = [np.median(s.mean(axis=2), axis=1) for s in strips]
+    radius = max(3, round(image.height * .0125))
+    smooth = [np.convolve(np.pad(s, radius, mode="edge"),
+                          np.full(2 * radius + 1, 1. / (2 * radius + 1)), mode="valid")
+              for s in levels]
+    if np.quantile(np.abs(smooth[0] - smooth[1]), .90) > 22:
+        return None
+    for s in smooth:
+        a, b = np.mean(s[:32]), np.mean(s[-32:])
+        if min(a, b) > 23 or max(a, b) < 170:
+            return None
+        sign = 1 if b >= a else -1
+        if np.sum(np.maximum(0, -sign * np.diff(s))) > abs(b - a) * .19:
+            return None
+    out = []
+    for side, (strip, level, width) in enumerate(zip(strips, smooth, (left_width, right_width))):
+        # Carry real, fine-grained scan texture, but not long dark strokes or
+        # adjacent art. Keep the mean at the level measured next to the seam.
+        sample = strip.mean(axis=2)
+        grain = np.clip(sample - np.median(sample, axis=1)[:, None], -15, 15)
+        grain -= grain.mean(axis=1, keepdims=True)
+        phase = -width if side == 0 else 0
+        col = (np.arange(width) + phase) % strip.shape[1]
+        extended = np.clip(np.rint(level[:, None] + grain[:, col]), 0, 255).astype(np.uint8)
+        out.append(Image.fromarray(extended).convert(image.mode))
+    return out
+
+
+def _paper_edge_ends_in_diagonal_ink(image, side):
+    """A sharp terminal ink wedge is not a continuous background fade."""
+    import numpy as np
+
+    w, h = image.size
+    if w < 250 or h < 450:
+        return False
+    lane = max(15, round(w * .05))
+    gray = np.asarray(image.convert("L").crop(
+        (0, 0, lane, h) if side == "left" else (w - lane, 0, w, h)))
+    if side == "right":
+        gray = gray[:, ::-1]
+    if (np.mean(gray[:round(.66 * h)] >= 248) < .99
+            or np.mean(gray[-round(.12 * h):] <= 12) < .99):
+        return False
+    columns = np.asarray([np.median(part, axis=1) for part in np.array_split(gray, 9, axis=1)])
+    front = []
+    for col in columns:
+        dark = np.flatnonzero(col <= 20)
+        if not len(dark):
+            return False
+        y = int(dark[0])
+        if (np.mean(col[:y] >= 245) < .985 or np.mean(col[y:] <= 20) < .985
+                or np.mean((col > 20) & (col < 245)) > .012):
+            return False
+        front.append(y)
+    # A barely diagonal trim or a straight black/white field stays under the
+    # established field rules. A steep ink wedge runs visibly into the art.
+    return bool(.74 * h <= front[0] <= .91 * h
+                and front[0] - front[-1] >= .085 * h
+                and np.count_nonzero(np.diff(front) < 0) >= 7)
+
+
+def _paired_narrow_completed_gradient(fitted, side, depth, opposite_depth, size):
+    """Continue a narrow real edge fade, not a dark patch inside a panel.
+
+    A full-height detector may reject the side because a later frame reaches
+    it. Require an independent black-to-paper ramp on the physical edge, a
+    long clean paper break, and a nearby real fade on the opposite side.
+    """
+    import numpy as np
+    from PIL import Image, ImageFilter
+
+    w, h = fitted.size
+    if depth or not opposite_depth or min(w, h) < 160 or size[0] > w * .08:
+        return None
+    band = min(12, max(4, round(w * .009)), int(opposite_depth))
+    if band < 4:
+        return None
+    gray = np.asarray(fitted.convert("L"))
+    target = gray[:, :band] if side == "left" else gray[:, -band:]
+    opposite = gray[:, -band:] if side == "left" else gray[:, :band]
+
+    def fade(strip):
+        # Find a sustained paper gap first. Later edge artwork must not
+        # contribute to either the phase or texture of this transition.
+        paper = (strip >= 242).mean(axis=1) >= .9
+        positions = np.flatnonzero(paper)
+        groups = np.split(positions, np.flatnonzero(np.diff(positions) > 1) + 1)
+        for run in groups:
+            if len(run) < max(14, round(h * .045)):
+                continue
+            start = int(run[0])
+            if not h * .12 <= start <= h * .75:
+                continue
+            prefix = strip[:start + max(3, round(h * .012))]
+            if (prefix[:round(h * .08)] <= 32).mean() < .96:
+                continue
+            arr = Image.fromarray(prefix).resize((1, len(prefix)), Image.Resampling.BOX)
+            values = np.asarray(arr.filter(ImageFilter.GaussianBlur(max(2, h * .003))))[:, 0].astype(float)
+            crossings = [np.flatnonzero(values >= tone) for tone in (30, 125, 225)]
+            if not all(c.size for c in crossings):
+                continue
+            lo, mid, hi = (int(c[0]) for c in crossings)
+            if not max(12, round(h * .012)) <= hi - lo <= round(h * .12):
+                continue
+            changes = np.diff(values)
+            if (-changes.clip(max=0)).sum() > 48 or changes.max() > 28:
+                continue
+            # Both halves must carry the same transition, rather than one
+            # stray bright scanner line or a piece of a drawing.
+            a, b = np.array_split(prefix[lo:hi + 1], 2, axis=1)
+            span = max(3, round(h * .008))
+            differences = a.mean(axis=1) - b.mean(axis=1)
+            if np.abs(np.convolve(differences, np.ones(span) / span, 'valid')).mean() > 30:
+                continue
+            return mid, start
+        return None
+
+    observed = fade(target)
+    corroboration = fade(opposite)
+    if observed is None or corroboration is None or abs(observed[0] - corroboration[0]) > h * .025:
+        return None
+    donor = fitted.crop((0, 0, band, h) if side == "left" else (w - band, 0, w, h))
+    donor.paste("white", (0, observed[1], band, h))
+    # The adjacent edge supplies the actual phase and texture. Do not draw
+    # panel lines from beyond the paper break, or mirror the opposite fade.
+    return _gradient_side_extension(donor, side, band, size, fitted.mode, clean_profile=True)
+
+
+def _paired_thin_descending_gradients(image, widths, *, anchor_thin_frame=False):
+    """Continue a verified lower paper-to-black field on both physical sides.
+
+    A full-height edge can contain a panel above the fade. Require the same
+    smooth tonal front on both sides, preceded by paper and ending in a
+    sustained black field. Never take texture from above that paper break.
+    """
+    import numpy as np
+    from PIL import Image
+
+    w, h = image.size
+    band = min(18, max(12, round(w * .012)))
+    if h < 500 or not 1 <= min(widths) <= max(widths) <= min(band - 5, w * .012):
+        return None
+    y0 = round(h * .49)
+    data = np.asarray(image.crop((0, y0, w, h)).convert("RGB"))
+    strips = data[:, :band], data[:, -band:]
+    radius = max(3, round(h * .004))
+    kernel = np.full(2 * radius + 1, 1.0 / (2 * radius + 1))
+
+    def measure(strip):
+        gray = strip.astype(np.float32).mean(axis=2)
+        smooth = np.convolve(np.pad(gray.mean(axis=1), radius, mode="edge"), kernel, "valid")
+        if np.mean(gray[-round(h * .095):] <= 16) < .98:
+            return None
+        crossings = [np.flatnonzero(smooth >= level) for level in (225, 125, 30)]
+        if not all(rows.size for rows in crossings):
+            return None
+        hi, mid, lo = [int(rows[-1]) + 1 for rows in crossings]
+        if not .015 * h <= lo - hi <= .09 * h:
+            return None
+        white = np.flatnonzero(smooth[:hi] >= 251)
+        runs = np.split(white, np.flatnonzero(np.diff(white) > 1) + 1)
+        runs = [r for r in runs if len(r) >= max(9, round(.010 * h))
+                and hi - r[-1] <= .10 * h]
+        if not runs:
+            return None
+        start = int(runs[-1][-1]) - radius
+        slope_values = np.diff(smooth[start:lo + radius])
+        if np.maximum(slope_values, 0).sum() > 44 or -slope_values.min(initial=0) > 16:
+            return None
+        if np.mean(np.ptp(strip[start:], axis=2) > 12) > .02:
+            return None
+        # Verify both sub-bands so a stripe or line cannot supply the fade.
+        a, b = np.array_split(gray[hi:lo], 2, axis=1)
+        levels = np.convolve(a.mean(axis=1) - b.mean(axis=1), kernel, "same")
+        if np.quantile(np.abs(levels), .92) > 27:
+            return None
+        return y0 + start, y0 + mid, lo - hi
+
+    a, b = [measure(strip) for strip in strips]
+    if a is None or b is None or abs(a[1] - b[1]) > .24 * h:
+        return None
+    if max(a[2], b[2]) > 1.8 * min(a[2], b[2]):
+        return None
+    if anchor_thin_frame:
+        # A tall panel against one edge takes precedence over a hairline
+        # fill. Inspect only the upper art, not the shared fade below.
+        height_block = max(1, round(h * .05))
+        top = image.convert("L")
+        coverage = []
+        for x in (0, w - band):
+            occupied = []
+            paper = []
+            for y in range(height_block, 9 * height_block, height_block):
+                patch = np.asarray(top.crop((x, y, x + band, y + height_block)))
+                occupied.append(np.mean(patch <= 220) >= .78)
+                paper.append(np.mean(patch >= 240) >= .96)
+            coverage.append((occupied, paper))
+        on_edge = [
+            i for i in range(2)
+            if widths[i] * 1000 < (w + sum(widths)) * 8
+            and all(coverage[1 - i][1])
+            and any(all(coverage[i][0][j:j + 5]) for j in range(4))
+        ]
+        if len(on_edge) == 1 and sum(widths) <= band - 3:
+            widths = (0, sum(widths)) if on_edge[0] == 0 else (sum(widths), 0)
+    tilt = (b[1] - a[1]) / (w - band)
+    out = []
+    for is_left, width, (start, mid, length) in zip((True, False), widths, (a, b)):
+        if not width:
+            out.append(None)
+            continue
+        x0 = 0 if is_left else w - band
+        tile = np.asarray(image.crop((x0, start, x0 + band, h)))
+        gray = np.asarray(image.convert("L").crop((x0, start, x0 + band, h)), dtype=float)
+        best = None
+        rows = np.arange(max(0, mid - start - length), min(h - start, mid - start + length))
+        for x in (range(0, band - width - 2) if is_left else range(3, band - width + 1)):
+            boundary = x + width if is_left else x - 1
+            edge = 0 if is_left else band - 1
+            overlap = np.arange(3) * (1 if is_left else -1)
+            shift = round(tilt * (edge - boundary))
+            source_rows = np.clip(rows - shift, 0, h - start - 1)
+            err = np.mean(np.abs(gray[source_rows[:, None], boundary + overlap]
+                                  - gray[rows[:, None], edge + overlap]))
+            if best is None or err < best[0]:
+                best = err, x, shift
+        _, x, shift = best
+        r = np.clip(np.arange(h - start) - shift, 0, h - start - 1)
+        pixels = tile[r, x:x + width]
+        margin = Image.new(image.mode, (width, h), "white")
+        alpha = np.full((h - start, width), 255, dtype=np.uint8)
+        alpha[:radius] = np.linspace(0, 255, radius, dtype=np.uint8)[:, None]
+        margin.paste(Image.fromarray(np.ascontiguousarray(pixels)).convert(image.mode),
+                     (0, start), Image.fromarray(alpha))
+        out.append(margin)
+    return out
+
+
+def _paired_terminal_gradient_segment(fitted, side, depth, opposite_depth, size, fill):
+    """Extend only the verified bottom fade when an upper panel touches the edge."""
+    import numpy as np
+    from PIL import Image
+
+    w, h = fitted.size
+    if (depth or not opposite_depth or h < 500 or size[1] != h
+            or not 1 <= size[0] <= w * .055):
+        return None
+    band = min(18, max(8, round(w * .012)), int(opposite_depth))
+    if band < 8:
+        return None
+    start = round(h * .66)
+    data = np.asarray(fitted.crop((0, start, w, h)).convert("RGB"))
+    left, right = data[:, :band], data[:, -band:]
+    if any(np.mean(np.ptp(strip, axis=2) > 12) > .02 for strip in (left, right)):
+        return None
+
+    def measure(strip):
+        strip = strip.astype(np.float32).mean(axis=2)
+        values = np.median(strip, axis=1)
+        radius = max(5, round(h * .006))
+        kernel = np.full(2 * radius + 1, 1. / (2 * radius + 1))
+        smooth = np.convolve(np.pad(values, radius, mode="edge"), kernel, mode="valid")
+        groups = [np.flatnonzero(smooth >= level) for level in (22, 125, 225, 244)]
+        if not all(g.size for g in groups):
+            return None
+        lo, mid, hi, white = (int(g[0]) for g in groups)
+        plateau = round(h * .035)
+        if lo < plateau or not round(h * .022) <= hi - lo <= round(h * .12):
+            return None
+        if len(values) - white < plateau or np.mean(values[white+radius:] >= 240) < .97:
+            return None
+        y0 = lo - plateau
+        if np.quantile(smooth[y0:lo], .9) > 22:
+            return None
+        diffs = np.diff(smooth[y0:white+radius])
+        if np.maximum(-diffs, 0).sum() > 33 or diffs.max(initial=0) > 22:
+            return None
+        a, b = np.array_split(strip[lo:hi], 2, axis=1)
+        lane_diff = np.convolve(np.median(a, axis=1) - np.median(b, axis=1), kernel, mode="same")
+        if np.quantile(np.abs(lane_diff), .90) > 26:
+            return None
+        return y0, mid
+
+    a, b = measure(left), measure(right)
+    if a is None or b is None or abs(a[1] - b[1]) > h * .020:
+        return None
+    lead = (a if side == "left" else b)[0]
+    # The 22-level crossing verifies the broad fade, not its first visible
+    # grain. Backtrack through the dark field before feathering so that
+    # low-contrast texture doesn't start late at the added margin.
+    earliest = max(0, lead - round(h * .10))
+    strips = np.concatenate((left[earliest:lead], right[earliest:lead]), axis=1)
+    occupied = np.flatnonzero(np.any(strips > 48, axis=(1, 2)))
+    if occupied.size:
+        earliest += int(occupied[-1]) + 1
+    y = start + min(lead, earliest)
+    # Continue with an unflipped strip from the same field and scan rows.
+    # Match the overlap outside the donor, not mirrored pixels at the seam.
+    width = size[0]
+    reach = min(w, width + band + 25)
+    x0 = 0 if side == "left" else w - reach
+    strip = fitted.crop((x0, y, x0 + reach, h))
+    rgb = np.asarray(strip.convert("RGB"), dtype=np.float32)
+    ref = rgb[:, :band] if side == "left" else rgb[:, -band:]
+    overlap = 4
+    seam = ref[:, :overlap] if side == "left" else ref[:, -overlap:]
+    ref_rows = ref.mean(axis=(1, 2))
+    best = None
+    for off in range(2, reach - width - overlap + 1):
+        x = off if side == "left" else reach - off - width
+        patch = rgb[:, x:x + width]
+        phase = (rgb[:, x + width:x + width + overlap] if side == "left"
+                 else rgb[:, x - overlap:x])
+        if float(np.mean(np.ptp(patch, axis=2) > 12)) > .02:
+            continue
+        # Reject interior tracks that cross ink or a different field.
+        diff = patch.mean(axis=(1, 2)) - ref_rows
+        smooth = np.convolve(diff, np.ones(13) / 13, mode="same")
+        if np.quantile(np.abs(smooth), .97) > 21 or np.max(np.abs(smooth)) > 39:
+            continue
+        if np.mean(patch[-max(8, round(h * .025)):] >= 240) < .97:
+            continue
+        score = float(np.mean(np.abs(phase - seam))) + .20 * float(np.mean(np.abs(smooth)))
+        if best is None or score < best[0]:
+            best = score, x
+    pixels = np.asarray(strip)
+    if best is not None:
+        x = best[1]
+        pixels = pixels[:, x:x + width]
+    else:
+        # Only the narrow verified edge is safe here. Repeat its columns in
+        # their original order, rather than reflecting or borrowing panel art.
+        edge = pixels[:, :band] if side == "left" else pixels[:, -band:]
+        phase = -width if side == "left" else 0
+        pixels = edge[:, (np.arange(width) + phase) % band]
+    margin = Image.new(fitted.mode, size, fill)
+    extra = Image.fromarray(np.ascontiguousarray(pixels)).convert(fitted.mode)
+    alpha = np.full((h-y, size[0]), 255, dtype=np.uint8)
+    feather = max(5, round(h * .014))
+    alpha[:feather] = np.linspace(0, 255, feather, dtype=np.uint8)[:, None]
+    margin.paste(extra, (0, y), Image.fromarray(alpha))
+    return margin
+
+
 def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, background_hint=None, background_source=None):
     """Contain and pad, optionally extending the two side fields separately."""
     from PIL import Image, ImageOps
@@ -2962,9 +3716,21 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
     center_x, center_y = _padding_centering(image, canvas, fill)
     offset_x = int((canvas[0] - fitted.width) * center_x)
     offset_y = int((canvas[1] - fitted.height) * center_y)
+    if fitted.height == canvas[1]:
+        offset_x = _snap_thin_side_padding(fitted, canvas[0], offset_x)
     padded = Image.new(fitted.mode, canvas, fill)
+    padded.info["maic_content_box"] = (offset_x, offset_y, offset_x + fitted.width, offset_y + fitted.height)
 
     if edge_padding and fitted.width < canvas[0] and fitted.height == canvas[1]:
+        bounded_fields = (
+            _bounded_dark_side_fields(image)
+            if background_hint is None and background_source is None else None
+        )
+        if bounded_fields is not None:
+            _paste_bounded_dark_side_fields(padded, fitted, image, bounded_fields, offset_x)
+            padded.paste(fitted, (offset_x, offset_y))
+            return padded
+
         hard_fields = _hard_field_side_transitions(image) if background_hint is None else None
         if hard_fields is not None:
             fitted = fitted.copy()
@@ -2990,6 +3756,8 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
                 ("left", 0, offset_x),
                 ("right", offset_x + fitted.width, canvas[0]),
             ):
+                if x0 == x1:
+                    continue
                 _, top, bottom, _ = hard_fields[side]
                 split, _, colors = transitions[side]
                 padded.paste(top, (x0, 0, x1, split))
@@ -3006,7 +3774,31 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
             padded.paste(fitted, (offset_x, offset_y))
             return padded
 
+        if background_source is None and background_hint is None:
+            from ._screened_margins import paired_screened_margins
+
+            right_x = offset_x + fitted.width
+            result = paired_screened_margins(fitted, offset_x, canvas[0] - right_x)
+            if result is not None:
+                margins, white_tail = result
+                if white_tail:
+                    fitted = fitted.copy()
+                    for side in ("left", "right"):
+                        _clean_hard_field_white_seam(fitted, side, None, False)
+                padded.paste(margins[0], (0, 0))
+                padded.paste(margins[1], (right_x, 0))
+                padded.paste(fitted, (offset_x, 0))
+                padded.info["maic_paired_gradient"] = True
+                return padded
+
         (left_fill, right_fill), gradient_depths = _horizontal_padding_plan(image, fill)
+        if background_hint is None and background_source is None:
+            sides = [side for side in ("left", "right") if gradient_depths.get(side)]
+            if len(sides) == 1 and _paper_edge_ends_in_diagonal_ink(image, sides[0]):
+                padded.paste("white", (0, 0, canvas[0], canvas[1]))
+                padded.paste(fitted, (offset_x, offset_y))
+                padded.info["maic_solid_padding"] = True
+                return padded
         shared_background = _shared_page_background(image)
         if background_hint is not None:
             shared_background = _as_page_color(image, background_hint)
@@ -3024,6 +3816,17 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
                 reference = background_source.resize((max(1, round(background_source.width * scale)),
                                                       max(1, round(background_source.height * scale))), method)
             fields = _neutral_color_page_fields(reference)
+            if background_hint is None and _one_sided_texture_cannot_continue(fitted, fields):
+                # Padding is still requested. Keep the whole canvas and use
+                # the nearer black/white endpoint of the trusted neutral field
+                # on both sides, rather than borrowing a mismatched texture.
+                shade = fields[0][1]
+                gray = .299 * shade[0] + .587 * shade[1] + .114 * shade[2]
+                fallback = "white" if gray >= 128 else "black"
+                padded.paste(fallback, (0, 0, canvas[0], canvas[1]))
+                padded.paste(fitted, (offset_x, offset_y))
+                padded.info["maic_solid_padding"] = True
+                return padded
             pool_edges = False
             if not fields:
                 fields = _interrupted_page_fields(reference)
@@ -3036,6 +3839,7 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
                     (side, shade) for side, shade in fields
                     if max(abs(float(a) - b) for a, b in zip(shade, background_hint)) <= 8
                 ]
+            output_fit = fitted
             if fields:
                 reference_background = _as_page_color(
                     reference, Image.new(fitted.mode, (1, 1), shared_background).convert("RGB").getpixel((0, 0)),
@@ -3045,14 +3849,25 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
                     ("right", offset_x + fitted.width, canvas[0] - offset_x - fitted.width),
                 ):
                     if width > 0:
+                        seam_reference = reference
+                        if (background_source is None and not pool_edges
+                                and any(field_side == side for field_side, _ in fields)
+                                and _dark_field_scan_fringe(image, side)):
+                            if output_fit is fitted:
+                                output_fit = fitted.copy()
+                            fringe = max(1, round(fitted.width / image.width))
+                            edge = 0 if side == "left" else fitted.width - fringe
+                            donor = 2 * fringe if side == "left" else fitted.width - 3 * fringe
+                            output_fit.paste(fitted.crop((donor, 0, donor + fringe, fitted.height)), (edge, 0))
+                            seam_reference = output_fit
                         extension = _textured_page_field_extension(
-                            reference, side, width, reference_background, fields, pool_edges=pool_edges,
+                            seam_reference, side, width, reference_background, fields, pool_edges=pool_edges,
                             match_seam=background_source is None,
                             output_height=fitted.height,
                         )
                         extension = extension.convert(fitted.mode)
                         padded.paste(extension, (x0, 0))
-            padded.paste(fitted, (offset_x, offset_y))
+            padded.paste(output_fit, (offset_x, offset_y))
             return padded
 
         for side in ("left", "right"):
@@ -3077,6 +3892,25 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
             side: round(gradient_depths.get(side, 0) * fitted.width / image.width)
             for side in ("left", "right")
         }
+        if (background_hint is None and background_source is None
+                and left_fill == right_fill == "white"
+                and bool(scaled_gradient_depths["left"]) != bool(scaled_gradient_depths["right"])):
+            right_x = offset_x + fitted.width
+            paired = _paired_thin_descending_gradients(
+                fitted, (offset_x, canvas[0] - right_x), anchor_thin_frame=True,
+            )
+            if paired is not None:
+                left, right = paired
+                offset_x = left.width if left is not None else 0
+                right_x = offset_x + fitted.width
+                padded.info["maic_content_box"] = (offset_x, offset_y, right_x, offset_y + fitted.height)
+                if left is not None:
+                    padded.paste(left, (0, 0))
+                if right is not None:
+                    padded.paste(right, (right_x, 0))
+                padded.paste(fitted, (offset_x, offset_y))
+                padded.info["maic_paired_gradient"] = True
+                return padded
         shared_slope = (
             _shared_gradient_plane_slope(
                 fitted,
@@ -3086,6 +3920,16 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
             if gradient_depths.get("left_clean") and gradient_depths.get("right_clean")
             else None
         )
+        if (background_hint is None and background_source is None
+                and gradient_depths.get("left_clean") and gradient_depths.get("right_clean")):
+            right_x = offset_x + fitted.width
+            matched = _match_narrow_paired_background_fields(fitted, offset_x, canvas[0] - right_x)
+            if matched is not None:
+                padded.paste(matched[0], (0, 0))
+                padded.paste(matched[1], (right_x, 0))
+                padded.paste(fitted, (offset_x, offset_y))
+                padded.info["maic_paired_gradient"] = True
+                return padded
         if offset_x > 0:
             left_extension = (
                 _gradient_side_extension(
@@ -3100,6 +3944,16 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
                 if extend_gradients
                 else None
             )
+            if left_extension is None and background_hint is None and background_source is None:
+                left_extension = _paired_narrow_completed_gradient(
+                    fitted, "left", scaled_gradient_depths["left"],
+                    scaled_gradient_depths["right"], (offset_x, canvas[1]),
+                )
+            if left_extension is None and background_hint is None and background_source is None:
+                left_extension = _paired_terminal_gradient_segment(
+                    fitted, "left", scaled_gradient_depths["left"],
+                    scaled_gradient_depths["right"], (offset_x, canvas[1]), left_fill,
+                )
             padded.paste(
                 left_extension
                 if left_extension is not None
@@ -3122,6 +3976,16 @@ def _pad_to_canvas_base(image, canvas, method, fill, edge_padding=False, backgro
                 if extend_gradients
                 else None
             )
+            if right_extension is None and background_hint is None and background_source is None:
+                right_extension = _paired_narrow_completed_gradient(
+                    fitted, "right", scaled_gradient_depths["right"],
+                    scaled_gradient_depths["left"], (right_width, canvas[1]),
+                )
+            if right_extension is None and background_hint is None and background_source is None:
+                right_extension = _paired_terminal_gradient_segment(
+                    fitted, "right", scaled_gradient_depths["right"],
+                    scaled_gradient_depths["left"], (right_width, canvas[1]), right_fill,
+                )
             padded.paste(
                 right_extension
                 if right_extension is not None
@@ -3147,7 +4011,7 @@ def resize_to_device(
     upscale=True,
     stretch=False,
 ):
-    """Fit a page to the device canvas -- MAiC's decision, in one place.
+    """Fit a page to the device canvas -- maic's decision, in one place.
 
     This is the tree ``_maic_patched_resize_image`` applies inside KCC, so both
     paths size pages identically:
@@ -3217,10 +4081,7 @@ def uniform_padding_color(image, canvas, *, fill="white", background_hint=None,
                               upscale=upscale)
     if padded.size != canvas:
         return None
-    center_x, center_y = _padding_centering(image, canvas, fill)
-    left = int((canvas[0] - fitted_width) * center_x)
-    top = int((canvas[1] - fitted_height) * center_y)
-    right, bottom = left + fitted_width, top + fitted_height
+    left, top, right, bottom = padded.info.get("maic_content_box", (0, 0, *canvas))
     colors = []
     for x0, y0, x1, y1 in ((0, 0, left, canvas[1]), (right, 0, canvas[0], canvas[1]),
                           (left, 0, right, top), (left, bottom, right, canvas[1])):
@@ -3698,12 +4559,12 @@ def apply_page_number_cleanup(
             raise
         except Exception as exc:
             consecutive_errors += 1
-            log(f"  [!] MAiC page-number cleanup failed: {name}: {exc}")
+            log(f"  [!] maic page-number cleanup failed: {name}: {exc}")
             if consecutive_errors >= _MAX_CONSECUTIVE_ERRORS:
-                log("  [WARN] MAiC page-number cleanup disabled after 3 consecutive errors")
+                log("  [WARN] maic page-number cleanup disabled after 3 consecutive errors")
                 break
 
-    log(f"  [MAiC NUMBERS] Removed: {numbers_removed} from {pages_touched} files")
+    log(f"  [maic NUMBERS] Removed: {numbers_removed} from {pages_touched} files")
     return numbers_removed, pages_touched
 
 
@@ -3765,10 +4626,10 @@ def apply_margin_crop(
         except UserWarning:
             raise
         except Exception as exc:
-            log(f"  [!] MAiC crop failed: {name}: {exc}")
+            log(f"  [!] maic crop failed: {name}: {exc}")
 
     if cropped_count:
-        log(f"  [MAiC CROP] Applied: {cropped_count} files")
+        log(f"  [maic CROP] Applied: {cropped_count} files")
     return cropped_count
 
 
@@ -3824,5 +4685,5 @@ def apply_artifact_cleanup(
             log(f"  [!] Watermark cleanup failed: {name}: {exc}")
 
     if removed_total:
-        log(f"  [MAiC WATERMARKS] Removed: {removed_total} from {pages_touched} files")
+        log(f"  [maic WATERMARKS] Removed: {removed_total} from {pages_touched} files")
     return removed_total, pages_touched

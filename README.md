@@ -51,6 +51,16 @@ The extra-margin editor includes a color picker: select a pixel in the preview,
 then apply the margins. Esc cancels picking without discarding the margin draft.
 Excluded pages are omitted from page-number recognition and its chapter sequence.
 
+For native formats, open a black-and-white page with dark ink and light paper
+and choose **Set as contrast reference**. The browser remembers your choice
+for that volume. Use the final preview to check the result. Turn off
+**Contrast by reference** to keep the original tones. Color pages, covers
+and credits are skipped.
+
+The crop preview shows how many pixels the renderer adds on each side of a
+detected frame. Root-level `credit.*` and `credits.*` pages keep their layout
+on a white background. Manual crop and split settings still apply.
+
 Automatic padding preserves the page background through cropping and neural
 restoration, while keeping artwork out of generated margin texture.
 With Spread preview correction enabled, nearly uniform black split joins can

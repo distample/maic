@@ -112,6 +112,7 @@ ConvertPerSource = TypedDict(
 
 class ConvertStartPayload(TypedDict, total=False):
     sources: list[str]
+    contrast_references: dict[str, str]
     per_source_crop: dict[str, ConvertPerSource]
     excluded_files: list[str]
     bookmarks: dict[str, str]

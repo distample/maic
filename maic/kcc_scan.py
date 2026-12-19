@@ -578,15 +578,16 @@ def scan_spread_pages(
     save_sidecar: Callable[..., Any],
     logger: Any,
 ) -> dict[str, Any]:
-    """Keep the automatic crop away from the pages that get cut in two.
+    """Keep automatic crop away from spreads, the cover, and credits.
 
     A spread is bisected, and the crop then chases the ink of each half on its
     own: the halves come back trimmed differently and stop meeting at the seam.
-    So every wide page is marked No Crop the first time its source is opened.
-    Which pages that has already been done for is written to the sidecar, so a
-    page un-marked by hand is never marked again.
+    The book's cover and credits likewise retain their original layout.
+    The sidecar remembers which pages were offered No Crop, so removing the
+    check manually (or keeping an explicit crop) stays respected.
     """
     from ._image_pipeline import NATIVE_PAGE_HEIGHT, NATIVE_PAGE_WIDTH, spread_plan
+    from ._native_source import _COVER_STEMS, _CREDITS_STEMS, normalize_rel
 
     payload = scan_source_entries(
         source=source,
@@ -628,21 +629,38 @@ def scan_spread_pages(
     data = load_sidecar(source)
     offered = {str(x) for x in (data.get("auto-no-crop") or [])}
     marked = {str(x) for x in (data.get("no-crop") or [])}
-    applied = [rel for rel in spreads if rel not in offered and rel not in marked]
-    update_marks = applied or not offered.issuperset(spreads)
+    front_back = [
+        rel for rel in relpaths
+        if "/" not in normalize_rel(rel)
+        and os.path.splitext(normalize_rel(rel))[0] in (_COVER_STEMS | _CREDITS_STEMS)
+    ]
+    manual_geometry = set()
+    for key in ("custom-crop", "custom-split"):
+        manual_geometry.update(normalize_rel(rel) for rel in (payload.get(key) or {}))
+        manual_geometry.update(normalize_rel(rel) for rel in (data.get(key) or {}))
+    candidates = list(dict.fromkeys(spreads + front_back))
+    protected_set = set(front_back)
+    applied = [
+        rel for rel in candidates if rel not in offered and rel not in marked
+        and (rel not in protected_set or normalize_rel(rel) not in manual_geometry)
+    ]
+    update_marks = applied or not offered.issuperset(candidates)
     if update_marks or scan_cache is not None:
         try:
             updates: dict[str, Any] = {}
             if update_marks:
                 updates["nocrop"] = sorted(marked | set(applied))
-                updates["auto_nocrop"] = sorted(offered | set(spreads))
+                updates["auto_nocrop"] = sorted(offered | set(candidates))
             if scan_cache is not None:
                 updates["spread_scan"] = scan_cache
             save_sidecar(source, **updates)
         except Exception:
             logger.debug("Failed to record auto No Crop for %s", source, exc_info=True)
 
-    return {"ok": True, "spreads": spreads, "applied": applied}
+    result = {"ok": True, "spreads": spreads, "applied": applied}
+    if front_back:
+        result["cover_credits"] = front_back
+    return result
 
 
 def _ensure_kcc_importable() -> None:
@@ -995,6 +1013,13 @@ def compute_crop_preview(
     cleanup_padding: int = 2,
     page_number_scope: str = "",
     minimum_page_number: int = 1,
+    hq: bool = False,
+    no_padding: bool = False,
+    is_cover: bool = False,
+    is_credits: bool = False,
+    custom_crop: Any = None,
+    custom_split: Any = None,
+    extra_margin: Any = None,
 ) -> dict[str, Any]:
     """Compute preview crop data using the same crop algorithms as KCC."""
     try:
@@ -1034,12 +1059,26 @@ def compute_crop_preview(
         source_image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     except Exception:
         return {"ok": False, "error": "decode failed"}
+    if native and is_credits:
+        # Keep the source overlay on one intact page for manual editing.
+        no_processing = True
+        borders_color = "white"
+    from ._reviewed_cleanup import review_at_path, paint_review, number_decision, logo_matches
+
+    reviewed, review_row = review_at_path(path, page_number_scope, img_bytes, source_image.size, allowed_roots) if (
+        not no_processing and (maic_watermarks or maic_page_numbers)) else ({}, {})
     source_image = _apply_preview_edit_ops(source_image, edit_ops)
     artifact_ignore_mask = None
     watermark_matches: list[dict[str, Any]] = []
     watermarks_removed = 0
     watermark_decision: dict[str, Any] = {}
-    if bool(maic_watermarks) and bool(maic_watermark_page_enabled) and not bool(no_processing):
+    apply_logos = bool(maic_watermarks) and bool(maic_watermark_page_enabled) and not bool(no_processing)
+    if apply_logos and "logos" in reviewed:
+        paint_review(source_image, reviewed["logos"])
+        watermark_matches = logo_matches(reviewed["logos"])
+        watermarks_removed = len(watermark_matches)
+        watermark_decision = {"selectedIds": [m["id"] for m in watermark_matches], "source": "reviewed"}
+    elif apply_logos:
         try:
             from .autonomous import (
                 _load_artifact_profiles,
@@ -1066,7 +1105,12 @@ def compute_crop_preview(
     page_numbers_removed = 0
     page_number_decision: dict[str, Any] = {}
     page_number_error = ""
-    if bool(maic_page_numbers) and not bool(no_processing):
+    apply_numbers = bool(maic_page_numbers) and not bool(no_processing)
+    if apply_numbers and "page-numbers" in reviewed:
+        paint_review(source_image, reviewed["page-numbers"])
+        page_numbers_removed = len(reviewed["page-numbers"])
+        page_number_decision = number_decision(reviewed["page-numbers"], review_row)
+    elif apply_numbers:
         cleanup_key = _page_number_preview_cache_key(
             img_bytes,
             edit_ops,
@@ -1102,24 +1146,43 @@ def compute_crop_preview(
     )
     maic_preview_crop: dict[str, int] | None = None
     maic_content_crop: dict[str, int] | None = None
-    if bool(maic_crop) and not bool(no_processing) and not bool(webtoon):
+    native_frame_metadata = None
+    if not bool(no_processing) and not bool(webtoon):
         try:
             from .autonomous import apply_maic_crop
 
             maic_target_size = None
-            if bool(native) and int(profile_width or 0) > 0 and int(profile_height or 0) > 0:
+            if native and profile_width > 0 and profile_height > 0 and not is_cover:
                 from ._image_pipeline import page_render_canvas, spread_plan
+                from ._native_crop_geometry import plan_native_frame
+                from ._page_groups import _custom_crop_box
 
-                render_canvas = page_render_canvas((int(profile_width), int(profile_height)))
+                scale = 1.5 if hq else 1
+                render_canvas = page_render_canvas((int(profile_width*scale), int(profile_height*scale)))
                 if spread_plan(source_image.size, render_canvas, not bool(no_rotate)) == "single":
                     maic_target_size = render_canvas
+                    box = _custom_crop_box(custom_crop, source_image.size) if custom_crop else None
+                    frame = plan_native_frame(source_image, render_canvas, safe_maic_margin_pct,
+                        crop=maic_crop, manual_box=box, has_custom_crop=bool(custom_crop),
+                        no_padding=no_padding, has_custom_split=bool(custom_split),
+                        has_extra_margin=bool(extra_margin), has_edits=bool(edit_ops),
+                        borders_color=borders_color)
+                    if frame is not None:
+                        native_frame_metadata = frame.crop_metadata()
+                        maic_source_crop = native_frame_metadata["source_crop"]
+                        source_image = source_image.crop(frame.retained)
+                        maic_margin_px = max(0, maic_source_crop["bottom"]-
+                            native_frame_metadata["content_crop"]["bottom"],
+                            native_frame_metadata["content_crop"]["top"]-maic_source_crop["top"])
+                        maic_crop_applied = True
 
-            source_image, maic_source_crop, maic_crop_applied = apply_maic_crop(
-                source_image,
-                preserved_margin_percent=maic_margin_pct,
-                target_size=maic_target_size,
-                artifact_ignore_mask=artifact_ignore_mask,
-            )
+            if native_frame_metadata is None and maic_crop and not is_cover:
+                source_image, maic_source_crop, maic_crop_applied = apply_maic_crop(
+                    source_image,
+                    preserved_margin_percent=maic_margin_pct,
+                    target_size=maic_target_size,
+                    artifact_ignore_mask=artifact_ignore_mask,
+                )
         except Exception:
             maic_crop_applied = False
 
@@ -1266,7 +1329,7 @@ def compute_crop_preview(
             inter_rows = []
             inter_cols = []
 
-    # The conversion pipeline crops with MAiC before KCC, but the preview keeps
+    # The conversion pipeline crops with maic before KCC, but the preview keeps
     # showing the original page and visualizes the resulting cut with the same
     # shaded overlay used for KCC. Translate the final processing-space crop
     # back into coordinates of the displayed preview variant.
@@ -1327,6 +1390,9 @@ def compute_crop_preview(
                 ),
             })
 
+        if native_frame_metadata and variant == "N":
+            maic_content_crop = native_frame_metadata["content_crop"]
+
         if variant == "R" and not bool(no_rotate):
             display_width, display_height = original_height, original_width
         else:
@@ -1368,6 +1434,7 @@ def compute_crop_preview(
         "mode": int(safe_mode),
         "crop_applied": bool(crop_applied),
         "maic_crop_applied": bool(maic_crop_applied),
+        "native_frame_geometry": native_frame_metadata,
         "maic_source_crop": maic_source_crop,
         "maic_preview_crop": maic_preview_crop,
         "maic_content_crop": maic_content_crop,
@@ -1547,7 +1614,13 @@ def serve_thumb_response(
             return data, mime
         source_image = _apply_preview_edit_ops(source_image, edit_ops)
         erase = bool(erase_artifacts) and not bool(no_processing)
-        if erase and bool(maic_watermarks) and bool(maic_watermark_page_enabled):
+        from ._reviewed_cleanup import review_at_path, paint_review
+
+        reviewed, _row = review_at_path(path, page_number_scope, data, source_image.size, allowed_roots) if (
+            erase and (maic_watermarks or maic_page_numbers)) else ({}, {})
+        if erase and bool(maic_watermarks) and bool(maic_watermark_page_enabled) and "logos" in reviewed:
+            paint_review(source_image, reviewed["logos"])
+        elif erase and bool(maic_watermarks) and bool(maic_watermark_page_enabled):
             try:
                 from .autonomous import (
                     _load_artifact_profiles,
@@ -1565,7 +1638,9 @@ def serve_thumb_response(
                 )
             except Exception:
                 pass
-        if erase and bool(maic_page_numbers):
+        if erase and bool(maic_page_numbers) and "page-numbers" in reviewed:
+            paint_review(source_image, reviewed["page-numbers"])
+        elif erase and bool(maic_page_numbers):
             cleanup_key = _page_number_preview_cache_key(
                 data,
                 edit_ops,

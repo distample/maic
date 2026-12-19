@@ -61,3 +61,7 @@ debug-*.log
 *.sidecar.json
 ___compare_*.py
 test-artifacts/
+
+# Keep local development tests and fixtures out of source releases.
+/tests/
+/test_native_cli.py

@@ -16,7 +16,8 @@ from typing import Any, TypedDict
 
 from bs4 import BeautifulSoup
 
-MAX_BYTES = 5 * 1024 * 1024
+# Inkstory's One Piece chapter list alone is about 8 MiB of HTML.
+MAX_BYTES = 16 * 1024 * 1024
 TIMEOUT_SECONDS = 20
 MAX_REDIRECTS = 3
 MAX_ROW_CHARS = 200

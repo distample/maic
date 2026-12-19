@@ -177,7 +177,7 @@ def _install_kfxlib_calibre_shim() -> Callable[[], None]:
     """Install minimal ``calibre.utils.config_base`` shim for bundled kfxlib.
 
     Bundled ``kfxlib`` imports ``calibre.utils.config_base.tweaks`` while running
-    KPR conversion. MAiC may execute this path under system Python where calibre
+    KPR conversion. maic may execute this path under system Python where calibre
     package is not importable. We provide a tiny runtime shim and restore
     ``sys.modules`` afterwards.
     """
@@ -230,7 +230,7 @@ def _run_native_epub_to_kfx(
     log_fn: Any = None,
     status_fn: Callable[[str, int | None], None] | None = None,
 ) -> tuple[int, str]:
-    """EPUB -> KFX with MAiC's own generator, without Kindle Previewer.
+    """EPUB -> KFX with maic's own generator, without Kindle Previewer.
 
     KCC has already produced the page images; this replaces only the KPR stage,
     so the conversion no longer depends on Kindle Previewer being installed.
@@ -312,7 +312,7 @@ def _is_native_kfx_mobi_format(requested: str) -> bool:
 
 
 def _is_native_format(requested: str) -> bool:
-    """Whether this format is built by MAiC rather than by KCC.
+    """Whether this format is built by maic rather than by KCC.
 
     The native formats share a pipeline and write their own containers, so they
     are the ones that still work when modules/ is empty.  "KFX maic" needs the
@@ -388,7 +388,7 @@ def _run_native_dir_to_kfx(
 ) -> tuple[int, str]:
     """Build KFX from a supported image folder without KCC or Kindle Previewer.
 
-    MAiC processes pages and constructs KFX fragments itself. Final Ion/YJ
+    maic processes pages and constructs KFX fragments itself. Final Ion/YJ
     container serialization uses the separately supplied kfxlib module.
     """
     def _log(msg: str) -> None:
@@ -481,6 +481,7 @@ def _run_native_dir_to_kfx(
             cleanup_method=str(payload.get("cleanup_method", "lama") or "lama"),
             cleanup_padding=as_int(payload.get("cleanup_padding", 2), 2),
             page_number_scope=source,
+            contrast_reference=(payload.get("contrast_references", {}).get(source, "") if not no_processing else ""),
             # Off / fast / exact; "no processing" ships the source unchanged.
             manga_upscale=0 if no_processing else as_int(payload.get("manga_upscale", 0), 0),
             scan_cleanup=bool(payload.get("scan_cleanup", False)) and not no_processing,
@@ -627,6 +628,7 @@ def _run_native_dir_to_kfx_mobi(
             cleanup_method=str(payload.get("cleanup_method", "lama") or "lama"),
             cleanup_padding=as_int(payload.get("cleanup_padding", 2), 2),
             page_number_scope=source,
+            contrast_reference=(payload.get("contrast_references", {}).get(source, "") if not no_processing else ""),
             manga_upscale=0 if no_processing else as_int(payload.get("manga_upscale", 0), 0),
             scan_cleanup=bool(payload.get("scan_cleanup", False)) and not no_processing,
             facing_pages=bool(payload.get("facing_pages", True)) and not no_processing,
@@ -739,6 +741,7 @@ def _run_native_dir_to_mobi(
             cleanup_method=str(payload.get("cleanup_method", "lama") or "lama"),
             cleanup_padding=as_int(payload.get("cleanup_padding", 2), 2),
             page_number_scope=source,
+            contrast_reference=(payload.get("contrast_references", {}).get(source, "") if not no_processing else ""),
             # Off / fast / exact; "no processing" ships the source unchanged.
             manga_upscale=0 if no_processing else as_int(payload.get("manga_upscale", 0), 0),
             scan_cleanup=bool(payload.get("scan_cleanup", False)) and not no_processing,
@@ -843,12 +846,13 @@ def _run_native_dir_to_epub(
             cleanup_method=str(payload.get("cleanup_method", "lama") or "lama"),
             cleanup_padding=as_int(payload.get("cleanup_padding", 2), 2),
             page_number_scope=source,
+            contrast_reference=(payload.get("contrast_references", {}).get(source, "") if not no_processing else ""),
             # Off / fast / exact; "no processing" ships the source unchanged.
             manga_upscale=0 if no_processing else as_int(payload.get("manga_upscale", 0), 0),
             scan_cleanup=bool(payload.get("scan_cleanup", False)) and not no_processing,
             # Unlike the other two containers, nothing here draws the pair: the
             # spine names the side of the fold each page falls on and the
-            # reader puts them side by side.  MAiC still decides which pages
+            # reader puts them side by side.  maic still decides which pages
             # pair, which is what the option is.
             facing_pages=bool(payload.get("facing_pages", True)) and not no_processing,
             # Reaches a Kindle too: Send-to-Kindle turns the EPUB into KFX, and
@@ -2666,7 +2670,7 @@ def create_convert_blueprint(
                                     convert_log(f"  [KFX] Converting: {os.path.basename(epub_path)}")
                                     convert_log(
                                         "  [KFX] Backend: "
-                                        + ("MAiC native (no Kindle Previewer)" if kfx_native
+                                        + ("maic native (no Kindle Previewer)" if kfx_native
                                            else "KPR CLI + kfxlib"
                                                 + (" (+sdr multi-container)" if kfx_multi_container else ""))
                                     )
@@ -2872,7 +2876,7 @@ def create_convert_blueprint(
 
     @bp.route("/api/convert/detect-spreads", methods=["POST"])
     def api_convert_detect_spreads():
-        """Mark the source's wide pages No Crop, once each."""
+        """Default spreads, cover, and credits to No Crop once per page."""
         data = json_body()
         source = data.get("path", "")
         valid, err = require_non_empty_str(source, field="path", code=EC.INVALID_PAYLOAD)
@@ -2958,6 +2962,13 @@ def create_convert_blueprint(
             cleanup_method=cleanup_method,
             cleanup_padding=cleanup_padding,
             page_number_scope=page_number_scope,
+            hq=as_bool(data.get("hq", False)),
+            no_padding=as_bool(data.get("no_padding", False)),
+            is_cover=as_bool(data.get("is_cover", False)),
+            is_credits=as_bool(data.get("is_credits", False)),
+            custom_crop=data.get("custom_crop"),
+            custom_split=data.get("custom_split"),
+            extra_margin=data.get("extra_margin"),
             minimum_page_number=max(1, min(10000, as_int(
                 (data if request.method == "POST" else request.args).get("minimum_page_number", 1), 1))),
         )
@@ -2981,6 +2992,39 @@ def create_convert_blueprint(
             image_bytes = _load_image_bytes(path, roots)
             if not image_bytes:
                 return jsonify(ok=False, error="Cannot read image"), 400
+            from PIL import Image
+            from io import BytesIO
+            from ._reviewed_cleanup import review_at_path, CATEGORIES
+
+            data.pop("_reviewed_cleanup", None)
+            data.pop("_contrast_reference_levels", None)
+            reference = data.get("contrast_reference_path")
+            if reference and reference != path and not as_bool(data.get("no_processing")):
+                from ._page_groups import _read_page_bytes
+                from ._reference_contrast import reference_levels
+                from .path_access import is_safe_archive_internal_path
+
+                if not isinstance(reference, str):
+                    raise ValueError("Invalid contrast reference")
+                ref_outer, _, ref_inner = reference.partition("||")
+                scope = str(data.get("page_number_scope") or "")
+                if (not os.path.isdir(scope)
+                        or not is_under_allowed_root(scope, roots)
+                        or not is_under_allowed_root(path.split("||", 1)[0], [scope])
+                        or not is_under_allowed_root(ref_outer, [scope])
+                        or (ref_inner and not is_safe_archive_internal_path(ref_inner))):
+                    raise ValueError("Contrast reference must be from the current volume")
+                if not (as_bool(data.get("is_cover")) or as_bool(data.get("is_credits"))):
+                    data["_contrast_reference_levels"] = reference_levels(_read_page_bytes(reference))
+            if (not as_bool(data.get("is_credits")) and not as_bool(data.get("no_processing"))
+                    and (as_bool(data.get("maic_page_numbers")) or as_bool(data.get("maic_watermarks")))):
+                with Image.open(BytesIO(image_bytes)) as im:
+                    masks, row = review_at_path(path, str(data.get("page_number_scope", "")), image_bytes, im.size, roots)
+                if masks:
+                    enables = (as_bool(data.get("maic_page_numbers")),
+                               as_bool(data.get("maic_watermarks")) and as_bool(data.get("maic_watermark_page_enabled", True)))
+                    data["_reviewed_cleanup"] = {"size": row["size"], "sha256": row["sha256"],
+                        **{kind: row[kind] for kind, enabled in zip(CATEGORIES, enables) if enabled and kind in masks}}
             return jsonify(render_final_preview(image_bytes, data))
         except (ValueError, TypeError, OSError) as exc:
             return jsonify(ok=False, error=str(exc)), 400

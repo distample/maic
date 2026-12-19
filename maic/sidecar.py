@@ -7,8 +7,8 @@ Stored next to the source as:
 
 Keys:
   - "no-crop": [relPath, ...]
-  - "auto-no-crop": [relPath, ...]   pages the spread scan has already offered
-    No Crop to, so one un-marked by hand is never marked again
+  - "auto-no-crop": [relPath, ...]   pages already offered automatic No Crop
+    so a page unmarked by hand is never marked again
   - "custom-crop": {relPath: {top,bottom,left,right,width,height}, ...}
   - "custom-split": {relPath: {split,width,height,axis}, ...}
   - "excluded": [relPath, ...]

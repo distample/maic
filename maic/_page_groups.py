@@ -2,7 +2,7 @@
 
 This is the half of the native pipeline that no container knows about.  It
 walks the source with :mod:`maic._native_source`, applies every page transform
-MAiC offers -- crop, hand split, edit ops, extra margins, page-number cleanup,
+maic offers -- crop, hand split, edit ops, extra margins, page-number cleanup,
 device sizing, upscaling -- encodes the result, and pairs facing pages into
 sections.
 
@@ -64,6 +64,27 @@ def _thumbnail_from_image(img, aspect=None, pad_rgb=(255, 255, 255), quality=Non
     out = io.BytesIO()
     img.save(out, "JPEG", quality=quality or _THUMB_QUALITY, optimize=True)
     return out.getvalue(), w, h
+
+
+def _page_flip_art(page):
+    """Keep drawn fields, but omit plain white letterboxing from Page Flip."""
+    box = page.info.get("maic_content_box")
+    if not box:
+        return page
+    x0, y0, x1, y1 = map(int, box)
+    w, h = page.size
+
+    def white(rect):
+        rgb = page.crop(rect).convert("RGB")
+        return all(lo >= 250 for lo, _ in rgb.getextrema())
+
+    bounds = (
+        x0 if x0 > 0 and white((0, 0, x0, h)) else 0,
+        y0 if y0 > 0 and white((x0, 0, x1, y0)) else 0,
+        x1 if x1 < w and white((x1, 0, w, h)) else w,
+        y1 if y1 < h and white((x0, y1, x1, h)) else h,
+    )
+    return page.crop(bounds) if bounds != (0, 0, w, h) else page
 
 
 def _make_thumbnail(data, aspect=None, pad_rgb=(255, 255, 255), quality=None):
@@ -269,11 +290,15 @@ def _pages_from_file(
     cleanup=None,
     artifact_cleanup=None,
     artifact_profiles=None,
+    reviewed_cleanup=None,
+    is_credits=False,
     edit_ops=None,
     extra_margin=None,
     restore=None,
     scan_cleanup=None,
     build_previews=True,
+    contrast_reference_levels=None,
+    crop_geometry=None,
     log_fn=None,
 ):
     """One source image -> the one or two pages that make up its section.
@@ -300,7 +325,7 @@ def _pages_from_file(
     """
     from ._image_pipeline import (
         SPREAD_PREVIEW_DEEP_BLACK_THRESHOLD,
-        _resize_method, add_black_fold_preview_signal, cropped_page_background, custom_split_plan, detect_fill, has_gradient_background, match_split_join,
+        _resize_method, add_black_fold_preview_signal, cropped_page_background, custom_split_plan, detect_fill, manual_crop_background, match_split_join,
         pad_to_even, resize_to_device, rotate_page, save_jpeg, split_at,
         split_spread, spread_plan, spread_preview_edge_metrics, uniform_padding_color,
         spread_preview_likely,
@@ -309,7 +334,24 @@ def _pages_from_file(
     _log = log_fn or (lambda msg: None)
     data = _read_page_bytes(path)
 
+    # Preview and export share the same credits layout. Keep explicit edits
+    # and manual crop/split boxes, but never infer a cut or erase text.
+    if is_credits:
+        crop = split_spreads = rotate_spreads = stretch = no_padding = False
+        borders_color = "white"
+        cleanup = artifact_cleanup = artifact_profiles = reviewed_cleanup = None
+        restore = scan_cleanup = contrast_reference_levels = None
+
     size = _decode_image_size(data)
+    reviewed_masks = {}
+    if reviewed_cleanup:
+        from ._reviewed_cleanup import confirmed_regions
+
+        reviewed_masks = confirmed_regions(data, size, reviewed_cleanup)
+        if "page-numbers" in reviewed_masks:
+            cleanup = None
+        if "logos" in reviewed_masks:
+            artifact_cleanup = None
     # KFX carries JPEG, PNG and GIF; anything else -- WebP above all, which is
     # what most scanlation sources ship -- has to be re-encoded or the device
     # gets a blob it cannot draw.
@@ -323,9 +365,9 @@ def _pages_from_file(
     cleanup_kind = scan_cleanup.model_for(data) if scan_cleanup is not None else None
 
     if (plan == "single" and not rescale and not transcode and not crop and not cleanup
-            and not artifact_cleanup
+            and not artifact_cleanup and not any(reviewed_masks.values())
             and not custom_crop and not custom_split and not edit_ops and not extra_margin
-            and not grayscale and not restore_kind and not cleanup_kind):
+            and not grayscale and not restore_kind and not cleanup_kind and contrast_reference_levels is None):
         return [{
             "data": data, "width": size[0], "height": size[1], "rel": rel, "path": path,
         }]
@@ -335,7 +377,15 @@ def _pages_from_file(
     with Image.open(io.BytesIO(data)) as opened:
         image = opened.convert("RGB")
 
-    from ._frame_center import plan_corner_frame, render_corner_frame
+    from ._frame_center import (
+        plan_lateral_frame, render_corner_frame, render_lateral_frame,
+    )
+
+    tone_lut = None
+    if contrast_reference_levels is not None:
+        from ._reference_contrast import contrast_levels, contrast_lut
+
+        tone_lut = contrast_lut(contrast_levels(image), contrast_reference_levels)
 
     touched = False
     background_hint = None
@@ -345,6 +395,18 @@ def _pages_from_file(
         if painted:
             touched = True
             _log("EDIT: %d ops painted on %s" % (painted, rel))
+
+    if any(reviewed_masks.values()):
+        from PIL import ImageDraw
+
+        draw = ImageDraw.Draw(image)
+        for kind, masks in reviewed_masks.items():
+            for (l, t, r, b), color in masks:
+                draw.rectangle((l, t, r - 1, b - 1), fill=color)
+            if masks:
+                touched = True
+                label = "NUMBERS" if kind == "page-numbers" else "WATERMARK"
+                _log("%s: removed %d reviewed match(es) from %s" % (label, len(masks), rel))
 
     if artifact_cleanup:
         from .autonomous import (
@@ -392,13 +454,23 @@ def _pages_from_file(
                 size = image.size
                 touched = True
 
-    corner_frame = None
-    if (crop and rescale and plan == "single" and not no_padding and not stretch
-            and not (custom_crop or custom_split or extra_margin or edit_ops)
-            and str(borders_color or "none").strip().lower() not in {"white", "black"}
-            and (upscale or image.width >= canvas[0] or image.height >= canvas[1])):
-        corner_frame = plan_corner_frame(image, canvas, margin_pct)
-    if custom_crop:
+    from ._native_crop_geometry import plan_native_frame
+    from ._sloped_frame import render_edge_anchored_frame, render_sloped_frame, render_terminal_screen_frame
+
+    box = _custom_crop_box(custom_crop,image.size) if custom_crop else None
+    frame = plan_native_frame(image, canvas, margin_pct, crop=crop, manual_box=box,
+        has_custom_crop=bool(custom_crop), has_custom_split=bool(custom_split), no_padding=no_padding,
+        stretch=stretch, has_extra_margin=bool(extra_margin), has_edits=bool(edit_ops),
+        borders_color=borders_color, upscale=upscale) if rescale and plan == "single" else None
+    anchored_frame = frame.plan if frame and frame.kind=="anchored" else None
+    terminal_frame = frame.plan if frame and frame.kind=="terminal" else None
+    sloped_frame = frame.plan if frame and frame.kind=="sloped" else None
+    corner_frame = frame.plan if frame and frame.kind=="corner" else None
+    if frame and crop_geometry is not None:
+        crop_geometry.update(frame.crop_metadata())
+    if anchored_frame is not None or terminal_frame is not None:
+        pass  # The specialized renderer applies the geometry in source coordinates.
+    elif custom_crop:
         # The user's own crop box, in the coordinates of the untouched image --
         # which is why these pages are kept out of the automatic crop.  The
         # stored size is checked first: if the file changed under the sidecar,
@@ -409,8 +481,8 @@ def _pages_from_file(
                  % (rel, image.size[0], image.size[1]))
         else:
             cropped = image.crop(box)
-            background_hint = cropped_page_background(image, cropped)
-            if background_hint is not None or has_gradient_background(image):
+            background_hint, keep_reference = manual_crop_background(image, cropped)
+            if keep_reference:
                 background_source = image.copy()
                 background_source.info["maic_crop_reference_box"] = box
             image = cropped
@@ -418,7 +490,7 @@ def _pages_from_file(
             touched = True
             if canvas and split_spreads:
                 plan = spread_plan(size, canvas, rotate_spreads)
-    elif crop and corner_frame is None:
+    elif crop and corner_frame is None and sloped_frame is None:
         from .autonomous import apply_maic_crop
 
         try:
@@ -443,6 +515,16 @@ def _pages_from_file(
                 if canvas and split_spreads:
                     plan = spread_plan(size, canvas, rotate_spreads)
 
+    if tone_lut is not None:
+        from ._reference_contrast import apply_contrast
+
+        image = apply_contrast(image, tone_lut)
+        if background_source is not None:
+            background_source = apply_contrast(background_source, tone_lut)
+        if background_hint is not None:
+            background_hint = tuple(tone_lut[value] for value in background_hint)
+        touched = True
+
     if extra_margin:
         image, added = _apply_extra_margin(image, extra_margin)
         if added:
@@ -464,7 +546,22 @@ def _pages_from_file(
     model_padding_fill = None
     model_changed_image = False
     automatic_padding = str(borders_color or "none").strip().lower() not in {"white", "black"}
-    if (corner_frame is None and rescale and not no_padding and not stretch and plan == "single" and not custom_split
+    from ._image_pipeline import _diagonal_page_field, _render_diagonal_page_field
+    diagonal_field = (
+        _diagonal_page_field(image)
+        if automatic_padding and corner_frame is None and sloped_frame is None and rescale and plan == "single"
+        and not (no_padding or stretch or background_hint or background_source)
+        and not (custom_crop or custom_split or extra_margin or edit_ops)
+        and (upscale or image.width >= canvas[0] or image.height >= canvas[1])
+        else None
+    )
+    lateral_frame = None
+    if (diagonal_field is None and automatic_padding and corner_frame is None and sloped_frame is None and crop and rescale
+            and plan == "single" and not no_padding and not stretch
+            and not (custom_crop or custom_split or extra_margin or edit_ops)
+            and (upscale or image.width >= canvas[0] or image.height >= canvas[1])):
+        lateral_frame = plan_lateral_frame(image, canvas)
+    if (corner_frame is None and sloped_frame is None and rescale and not no_padding and not stretch and plan == "single" and not custom_split
             and automatic_padding and (cleanup_kind or restore_kind)):
         analysis = image.convert("L") if grayscale else image
         model_padding_fill = uniform_padding_color(
@@ -606,22 +703,66 @@ def _pages_from_file(
     else:
         parts = [image]
 
-    # The Page Flip preview is built from the page before it is padded out to
-    # the canvas, so the strip shows art edge to edge instead of the white the
-    # padding adds.  It is cut here, off the art the model and the resize have
-    # just finished with, rather than stashed full size for the generator to
-    # re-encode: that cost a JPEG generation per page and held the book twice.
-    unpadded = [None] * len(parts)
+    # Build Page Flip from the final page. Drop plain white letterboxing,
+    # but retain any black or textured gradient fields that were drawn.
+    previews = [None] * len(parts)
+    gradient_field_side = None
     if rescale:
         sized = []
         for index, part in enumerate(parts):
+            if terminal_frame is not None and plan == "single":
+                fitted = render_terminal_screen_frame(part, canvas, terminal_frame, _resize_method(part, canvas))
+                _log("CROP: %s centered the terminal frames and removed the excess lower screen" % rel)
+                if build_previews:
+                    previews[index] = _thumbnail_from_image(_page_flip_art(fitted))
+                sized.append(fitted)
+                continue
+            if anchored_frame is not None and plan == "single":
+                fitted = render_edge_anchored_frame(part, canvas, anchored_frame, _resize_method(part, canvas))
+                if fitted is not None:
+                    _log("PADDING: %s centered the printed frames and extended screened field (%s)" %
+                         (rel, anchored_frame.side))
+                    if build_previews:
+                        previews[index] = _thumbnail_from_image(_page_flip_art(fitted))
+                    sized.append(fitted)
+                    continue
+            if sloped_frame is not None and plan == "single":
+                fitted = render_sloped_frame(part, canvas, sloped_frame, _resize_method(part, canvas))
+                _log("PADDING: %s centered the panels and continued the sloped screen (%s)" % (rel, sloped_frame.side))
+                if build_previews:
+                    previews[index] = _thumbnail_from_image(_page_flip_art(fitted))
+                sized.append(fitted)
+                continue
             if corner_frame is not None and plan == "single":
                 fitted = render_corner_frame(part, canvas, corner_frame, _resize_method(part, canvas))
                 _log("PADDING: %s centered the outer frames without extending corner tone" % rel)
                 if build_previews:
-                    unpadded[index] = _thumbnail_from_image(part)
+                    previews[index] = _thumbnail_from_image(_page_flip_art(fitted))
                 sized.append(fitted)
                 continue
+            if diagonal_field is not None and plan == "single":
+                fitted = _render_diagonal_page_field(
+                    part, canvas, _resize_method(part, canvas), fill, diagonal_field,
+                )
+                if fitted is not None:
+                    _log("PADDING: %s continued a clean diagonal field (%s)" % (rel, diagonal_field[0]))
+                    if build_previews:
+                        previews[index] = _thumbnail_from_image(_page_flip_art(fitted))
+                    sized.append(fitted)
+                    continue
+            if lateral_frame is not None and plan == "single":
+                fitted = render_lateral_frame(
+                    part, canvas, lateral_frame, _resize_method(part, canvas), fill,
+                )
+                if fitted is not None:
+                    side, kind, _ = lateral_frame
+                    _log("PADDING: %s aligned by the printed frame (%s %s)" % (rel, side, kind))
+                    if kind == "gradient":
+                        gradient_field_side = side
+                    if build_previews:
+                        previews[index] = _thumbnail_from_image(_page_flip_art(fitted))
+                    sized.append(fitted)
+                    continue
             fitted = resize_to_device(
                 part, canvas,
                 spread_half=(plan == "split"),
@@ -634,7 +775,7 @@ def _pages_from_file(
                 stretch=stretch,
             )
             if build_previews and fitted.size != part.size and not no_padding and plan != "split":
-                unpadded[index] = _thumbnail_from_image(part)
+                previews[index] = _thumbnail_from_image(_page_flip_art(fitted))
             sized.append(fitted)
         parts = sized
     elif transcode:
@@ -644,7 +785,9 @@ def _pages_from_file(
         _encoded_page(part, rel, path, quality, fmt=page_format, mozjpeg=mozjpeg, log_fn=_log)
         for part in parts
     ]
-    for page, preview in zip(pages, unpadded):
+    if gradient_field_side and len(pages) == 1:
+        pages[0]["original_gradient_field_side"] = gradient_field_side
+    for page, preview in zip(pages, previews):
         if preview is not None:
             page["thumb_data"], width, height = preview
             page["thumb_size"] = (width, height)
@@ -688,6 +831,17 @@ def pair_facing_pages(page_groups, toc_entries=(), log_fn=None):
     if len(page_groups) < 3:
         return page_groups, list(toc_entries or ())
 
+    # An opposing pair of native one-sided gradient margins is not
+    # evidence of a shared picture. Those two independent scans should
+    # not appear as a joined spread. Keep true split spreads unchanged.
+    independent = set()
+    for i, (a, b) in enumerate(zip(page_groups, page_groups[1:])):
+        if i and len(a) == len(b) == 1:
+            a_side = a[0].get("original_gradient_field_side")
+            b_side = b[0].get("original_gradient_field_side")
+            if {a_side, b_side} == {"left", "right"}:
+                independent.update((i, i + 1))
+
     def pairable(group):
         return len(group) == 1 and int(group[0]["width"]) < int(group[0]["height"])
 
@@ -695,7 +849,7 @@ def pair_facing_pages(page_groups, toc_entries=(), log_fn=None):
     # between two of those is a run to be paired.
     units, current = [], []
     for index, group in enumerate(page_groups):
-        if index == 0 or not pairable(group):
+        if index == 0 or index in independent or not pairable(group):
             if current:
                 units.append(("run", current))
                 current = []
@@ -779,6 +933,7 @@ def page_groups_from_dir(
     cleanup_method="lama",
     cleanup_padding=0,
     page_number_scope="",
+    contrast_reference="",
     manga_upscale=0,
     scan_cleanup=False,
     facing_pages=False,
@@ -835,13 +990,26 @@ def page_groups_from_dir(
     crop, split_spreads, cleanup, no_padding and restore overrides below are
     unconditional either way.
     """
-    from ._native_source import build_toc_entries, rekey_toc_entries, rel_variants, walk_source
+    from ._native_source import build_toc_entries, normalize_rel, rekey_toc_entries, rel_variants, walk_source
 
     _log = log_fn or (lambda msg: None)
 
     scan = walk_source(source_dir, excluded=excluded, log_fn=_log)
     if not scan["pages"] and not scan["cover"]:
         raise ValueError("no images found in %s" % source_dir)
+
+    tone_reference = None
+    reference_row = None
+    if contrast_reference:
+        from ._reference_contrast import reference_levels
+
+        reference_keys = rel_variants(contrast_reference, os.path.basename(str(source_dir).rstrip("/\\")))
+        reference_row = next((page for page in scan["pages"] if not page.get("is_credits")
+                              and normalize_rel(page["rel"]) in reference_keys), None)
+        if reference_row is None:
+            raise ValueError("Contrast reference page is missing or excluded: " + contrast_reference)
+        tone_reference = reference_levels(_read_page_bytes(reference_row["path"]))
+        _log("CONTRAST: using %s (ink %d, paper %d)" % (reference_row["rel"], *tone_reference))
 
     if canvas and resize:
         # Both native containers render above the screen and let the device do
@@ -899,6 +1067,9 @@ def page_groups_from_dir(
     cleanup = None
     artifact_cleanup = None
     artifact_profiles = None
+    from ._reviewed_cleanup import load_review, policy_matches
+
+    reviewed_pages = load_review(source_dir)
     if page_numbers or watermarks:
         from .autonomous import _load_artifact_profiles
 
@@ -977,11 +1148,16 @@ def page_groups_from_dir(
             # otherwise: not cropped, not enlarged, and -- by default -- not
             # resized at all. Product serializers turn the flag on so a large
             # source cover cannot become the viewport for every content page.
+            cover_path, cover_rel = scan["cover"]["path"], scan["cover"]["rel"]
+            cover_spec = reviewed_pages.get(cover_rel.replace("\\", "/").lower())
+            upscale_only = policy_matches(cover_path, cover_spec, "cover-upscale-only", _read_page_bytes)
             cover_pages = _pages_from_file(
-                scan["cover"]["path"], scan["cover"]["rel"],
+                cover_path, cover_rel,
                 **dict(options, split_spreads=False, no_padding=True, grayscale=False,
                        resize=(resize if resize_cover else False),
-                       crop=False, cleanup=None, artifact_cleanup=None, restore=None))
+                       crop=False, cleanup=None, artifact_cleanup=None,
+                       restore=restorer if upscale_only and resize and resize_cover else None,
+                       scan_cleanup=None if upscale_only else scan_cleaner))
             if mozjpeg:
                 # Nothing re-encodes the cover, so the repack every other page gets
                 # on the way out never reached it.  It changes the coding, not the
@@ -1017,6 +1193,8 @@ def page_groups_from_dir(
                 raise UserWarning("Conversion interrupted.")
             rel_key = page["rel"].replace("\\", "/").lower()
             overrides = {}
+            if tone_reference is not None and page is not reference_row and not page.get("is_credits"):
+                overrides["contrast_reference_levels"] = tone_reference
             if cleanup:
                 overrides["cleanup"] = dict(cleanup, chapter_key=str(chapter_start))
             bounds = custom_norm.get(rel_key)
@@ -1036,10 +1214,23 @@ def page_groups_from_dir(
                 overrides["extra_margin"] = margins_norm[rel_key]
                 margined += 1
             if watermark_match_norm is not None and rel_key not in watermark_match_norm:
-                # A saved watermark list is authoritative. Ordinary MAiC margin
+                # A saved watermark list is authoritative. Ordinary maic margin
                 # cropping still applies to pages removed from that list.
                 overrides["artifact_cleanup"] = None
                 overrides["artifact_profiles"] = None
+            if page.get("is_credits"):
+                overrides["is_credits"] = True
+            reviewed = reviewed_pages.get(rel_key)
+            if isinstance(reviewed, dict) and not page.get("is_credits"):
+                if split_spreads and policy_matches(page["path"], reviewed, "joined-spread", _read_page_bytes):
+                    overrides.update(crop=False, no_padding=True, spread_preview_mode=0)
+                use_review = {"size": reviewed.get("size"), "sha256": reviewed.get("sha256")}
+                if page_numbers and "page-numbers" in reviewed:
+                    use_review["page-numbers"] = reviewed["page-numbers"]
+                if (watermarks and "logos" in reviewed and
+                        (watermark_match_norm is None or rel_key in watermark_match_norm)):
+                    use_review["logos"] = reviewed["logos"]
+                overrides["reviewed_cleanup"] = use_review
             page_options = dict(options, **overrides) if overrides else options
             pages = _pages_from_file(page["path"], page["rel"], **page_options)
             page_to_book_page[index] = book_pages

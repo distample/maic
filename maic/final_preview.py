@@ -20,8 +20,9 @@ def render_final_preview(image_bytes, options):
     if as_bool(options.get("hq", False)):
         width, height = int(width * 1.5), int(height * 1.5)
     cover = as_bool(options.get("is_cover", False))
-    watermarks = processing and as_bool(options.get("maic_watermarks", False))
-    numbers = processing and not cover and as_bool(options.get("maic_page_numbers", False))
+    credits = as_bool(options.get("is_credits", False)) and not cover
+    watermarks = processing and not credits and as_bool(options.get("maic_watermarks", False))
+    numbers = processing and not credits and not cover and as_bool(options.get("maic_page_numbers", False))
     profiles = _load_artifact_profiles("") if watermarks or numbers else []
     padding = max(0, min(100, as_int(options.get("cleanup_padding"), 2)))
     color = str(options.get("borders_color") or "none")
@@ -33,8 +34,9 @@ def render_final_preview(image_bytes, options):
         path = os.path.join(directory, "page.img")
         with open(path, "wb") as handle:
             handle.write(image_bytes)
+        crop_geometry = {}
         pages = _pages_from_file(
-            path, "page", canvas=page_render_canvas((width, height)),
+            path, "page", is_credits=credits, canvas=page_render_canvas((width, height)),
             resize=processing, no_padding=cover or as_bool(options.get("no_padding", False)),
             righttoleft=as_bool(options.get("manga_mode", False)),
             split_spreads=processing and not cover,
@@ -48,6 +50,7 @@ def render_final_preview(image_bytes, options):
             custom_split=options.get("custom_split") if processing and not cover else None,
             extra_margin=options.get("extra_margin") if processing else None,
             edit_ops=options.get("edit_ops") if processing else None,
+            reviewed_cleanup=options.get("_reviewed_cleanup") if processing and not cover else None,
             artifact_profiles=profiles if watermarks and as_bool(options.get("maic_watermark_page_enabled", True)) else None,
             artifact_cleanup={"profiles": profiles, "padding": padding} if (
                 watermarks and not cover and as_bool(options.get("maic_watermark_page_enabled", True))
@@ -56,9 +59,10 @@ def render_final_preview(image_bytes, options):
                      "method": "fill", "scope_path": str(options.get("page_number_scope") or ""),
                      "minimum_page_number": options.get("minimum_page_number", 1)}
             if numbers else None,
-            build_previews=False,
+            contrast_reference_levels=options.get("_contrast_reference_levels") if processing and not cover else None,
+            build_previews=False, crop_geometry=crop_geometry,
         )
-    return {"ok": True, "pages": [
+    return {"ok": True, "crop_geometry": crop_geometry, "pages": [
         {"width": page["width"], "height": page["height"],
          "url": "data:image/jpeg;base64," + base64.b64encode(page["data"]).decode("ascii")}
         for page in pages
